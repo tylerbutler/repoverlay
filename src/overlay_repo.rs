@@ -5,7 +5,7 @@
 //! `<org>/<repo>/<overlay-name>/`
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -45,7 +45,7 @@ pub(crate) struct OverlayRepoMeta {
     /// The clone URL
     pub(crate) clone_url: String,
     /// When the repo was last fetched
-    pub(crate) last_fetched: DateTime<Utc>,
+    pub(crate) last_fetched: Timestamp,
     /// The current commit SHA
     pub(crate) commit: String,
 }
@@ -390,7 +390,7 @@ impl OverlayRepoManager {
         let commit = self.get_current_commit()?;
         let meta = OverlayRepoMeta {
             clone_url: self.config.url.clone(),
-            last_fetched: Utc::now(),
+            last_fetched: Timestamp::now(),
             commit,
         };
 
@@ -869,7 +869,7 @@ mod tests {
     fn test_overlay_repo_meta_roundtrip() {
         let meta = OverlayRepoMeta {
             clone_url: "https://github.com/org/repo.git".to_string(),
-            last_fetched: Utc::now(),
+            last_fetched: Timestamp::now(),
             commit: "abc123def456".to_string(),
         };
 

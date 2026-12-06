@@ -442,8 +442,7 @@ fn prune_empty_parents(target: &Path, path: &Path) {
         }
         if dir
             .read_dir()
-            .map(|mut entries| entries.next().is_none())
-            .unwrap_or(false)
+            .is_ok_and(|mut entries| entries.next().is_none())
         {
             if fs::remove_dir(dir).is_err() {
                 break;
@@ -828,7 +827,7 @@ pub(crate) fn apply_resolved_overlay(
 
         println!("  {} {}/", "+".green(), dir_path.display());
 
-        apply_guard.track(target_dir.clone());
+        apply_guard.track(target_dir);
         state.add_file(FileEntry {
             source: dir_path.clone(),
             target: dir_path.clone(),
@@ -978,7 +977,7 @@ pub(crate) fn apply_resolved_overlay(
 
         println!("  {} {}", "+".green(), target_rel.display());
 
-        apply_guard.track(target_file.clone());
+        apply_guard.track(target_file);
         state.add_file(FileEntry {
             source: rel_path.clone(),
             target: target_rel.clone(),
@@ -4900,8 +4899,8 @@ mod tests {
         fn partial_eq_str_ref() {
             let name = OverlayName::new("my-overlay");
             let s: &str = "my-overlay";
-            assert!(name == s);
-            assert!(name == "my-overlay");
+            assert_eq!(name, s);
+            assert_eq!(name, "my-overlay");
         }
     }
 

@@ -436,7 +436,7 @@ pub(crate) fn auto_commit_overlay(
                     );
                 }
                 Err(e) => {
-                    eprintln!("{} Could not pull latest changes: {e}", "Warning:".yellow(),);
+                    eprintln!("{} Could not pull latest changes: {e}", "Warning:".yellow());
                 }
                 _ => {}
             }

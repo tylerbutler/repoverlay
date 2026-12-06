@@ -1,0 +1,4 @@
+component: misc
+kind: Dependencies
+body: Building repoverlay from source now requires Rust 1.96 or later.
+time: 2026-12-05T21:24:52.848074-08:00

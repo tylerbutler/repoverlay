@@ -1,10 +1,10 @@
 use std::env;
 use std::process::Command;
-use vergen::{BuildBuilder, Emitter};
+use vergen::{Build, Emitter};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Emit build timestamp
-    let build = BuildBuilder::default().build_timestamp(true).build()?;
+    let build = Build::builder().build_timestamp(true).build();
     Emitter::default().add_instructions(&build)?.emit()?;
 
     // Capture git info directly to avoid vergen-gitcl version conflicts

@@ -386,11 +386,7 @@ fn remove_single_overlay_files(target: &Path, overlays_dir: &Path, name: &str) -
                 if dir == target {
                     break;
                 }
-                if dir
-                    .read_dir()
-                    .map(|mut d| d.next().is_none())
-                    .unwrap_or(false)
-                {
+                if dir.read_dir().is_ok_and(|mut d| d.next().is_none()) {
                     fs::remove_dir(dir).ok();
                     parent = dir.parent();
                 } else {

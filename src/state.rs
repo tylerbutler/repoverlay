@@ -6,8 +6,8 @@
 use crate::fs_util::atomic_write as atomic_write_impl;
 use crate::overlay_name::OverlayName;
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 use directories::ProjectDirs;
+use jiff::Timestamp;
 use log::{debug, warn};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
@@ -60,7 +60,7 @@ pub(crate) enum OverlaySource {
         #[serde(default)]
         subpath: Option<String>,
         /// When the cache was last updated
-        cached_at: DateTime<Utc>,
+        cached_at: Timestamp,
     },
     /// Overlay from the in-repo library (.repoverlay/library/)
     Library {
@@ -119,7 +119,7 @@ impl OverlaySource {
             git_ref,
             commit,
             subpath,
-            cached_at: Utc::now(),
+            cached_at: Timestamp::now(),
         }
     }
 
@@ -422,7 +422,7 @@ impl Default for GlobalMeta {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub(crate) struct OverlayState {
     pub(crate) name: String,
-    pub(crate) applied_at: DateTime<Utc>,
+    pub(crate) applied_at: Timestamp,
     pub(crate) source: OverlaySource,
     #[serde(default)]
     pub(crate) files: Vec<FileEntry>,
@@ -434,7 +434,7 @@ pub(crate) struct OverlayState {
     /// When the overlay was explicitly removed (if set, overlay should not be restored).
     /// This is only used in external state files to track removal intent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) removed_at: Option<DateTime<Utc>>,
+    pub(crate) removed_at: Option<Timestamp>,
 }
 
 impl OverlayState {
@@ -442,7 +442,7 @@ impl OverlayState {
     pub(crate) fn new(name: String, source: OverlaySource) -> Self {
         Self {
             name,
-            applied_at: Utc::now(),
+            applied_at: Timestamp::now(),
             source,
             files: Vec::new(),
             exclusions: Vec::new(),
@@ -648,7 +648,7 @@ pub(crate) fn remove_external_state(target: &Path, overlay_name: &str) -> Result
         let content = fs::read_to_string(&state_file)?;
         match sickle::from_str::<OverlayState>(&content) {
             Ok(mut state) => {
-                state.removed_at = Some(Utc::now());
+                state.removed_at = Some(Timestamp::now());
                 let updated_content =
                     sickle::to_string(&state).context("Failed to serialize state")?;
                 atomic_write(&state_file, &updated_content)?;
@@ -850,19 +850,27 @@ pub(crate) fn save_overlay_state(target: &Path, state: &OverlayState) -> Result<
     Ok(())
 }
 
-/// Format a `DateTime<Utc>` as a human-readable relative time string (e.g. "2 days ago").
-pub(crate) fn format_relative_time(dt: &DateTime<Utc>) -> String {
-    let now = Utc::now();
-    let duration = now.signed_duration_since(*dt);
+/// Preserve the UTC offset and fractional precision used by existing CLI output.
+pub(crate) fn format_rfc3339(timestamp: Timestamp) -> String {
+    let nanos = timestamp.subsec_nanosecond();
+    let pattern = if nanos == 0 {
+        "%Y-%m-%dT%H:%M:%S%:z"
+    } else if nanos % 1_000_000 == 0 {
+        "%Y-%m-%dT%H:%M:%S%.3f%:z"
+    } else if nanos % 1_000 == 0 {
+        "%Y-%m-%dT%H:%M:%S%.6f%:z"
+    } else {
+        "%Y-%m-%dT%H:%M:%S%.9f%:z"
+    };
+    timestamp.strftime(pattern).to_string()
+}
 
-    if duration.num_seconds() < 0 {
-        return "just now".to_string();
-    }
-
-    let seconds = duration.num_seconds();
-    let minutes = duration.num_minutes();
-    let hours = duration.num_hours();
-    let days = duration.num_days();
+/// Format a timestamp as a human-readable relative time string (e.g. "2 days ago").
+pub(crate) fn format_relative_time(dt: &Timestamp) -> String {
+    let seconds = Timestamp::now().duration_since(*dt).as_secs();
+    let minutes = seconds / 60;
+    let hours = minutes / 60;
+    let days = hours / 24;
     let weeks = days / 7;
     let months = days / 30;
     let years = days / 365;
@@ -899,6 +907,7 @@ pub(crate) fn format_relative_time(dt: &DateTime<Utc>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jiff::SignedDuration;
     use tempfile::TempDir;
 
     mod reapply_reference_tests {
@@ -972,87 +981,103 @@ mod tests {
     }
 
     #[test]
+    fn test_format_rfc3339_preserves_cli_precision() {
+        for (input, expected) in [
+            ("00Z", "00+00:00"),
+            ("00.1Z", "00.100+00:00"),
+            ("00.1234Z", "00.123400+00:00"),
+            ("00.1234567Z", "00.123456700+00:00"),
+        ] {
+            let timestamp = format!("2024-01-01T12:34:{input}").parse().unwrap();
+            assert_eq!(
+                format_rfc3339(timestamp),
+                format!("2024-01-01T12:34:{expected}")
+            );
+        }
+    }
+
+    #[test]
     fn test_format_relative_time_just_now() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         assert_eq!(format_relative_time(&now), "just now");
         assert_eq!(
-            format_relative_time(&(now - chrono::Duration::seconds(30))),
+            format_relative_time(&(now - SignedDuration::from_secs(30))),
             "just now"
         );
     }
 
     #[test]
     fn test_format_relative_time_minutes() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         assert_eq!(
-            format_relative_time(&(now - chrono::Duration::minutes(1))),
+            format_relative_time(&(now - SignedDuration::from_mins(1))),
             "1 minute ago"
         );
         assert_eq!(
-            format_relative_time(&(now - chrono::Duration::minutes(45))),
+            format_relative_time(&(now - SignedDuration::from_mins(45))),
             "45 minutes ago"
         );
     }
 
     #[test]
     fn test_format_relative_time_hours() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         assert_eq!(
-            format_relative_time(&(now - chrono::Duration::hours(1))),
+            format_relative_time(&(now - SignedDuration::from_hours(1))),
             "1 hour ago"
         );
         assert_eq!(
-            format_relative_time(&(now - chrono::Duration::hours(5))),
+            format_relative_time(&(now - SignedDuration::from_hours(5))),
             "5 hours ago"
         );
     }
 
     #[test]
     fn test_format_relative_time_days() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         assert_eq!(
-            format_relative_time(&(now - chrono::Duration::days(1))),
+            format_relative_time(&(now - SignedDuration::from_hours(24))),
             "1 day ago"
         );
         assert_eq!(
-            format_relative_time(&(now - chrono::Duration::days(4))),
+            format_relative_time(&(now - SignedDuration::from_hours(4 * 24))),
             "4 days ago"
         );
     }
 
     #[test]
     fn test_format_relative_time_weeks() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         assert_eq!(
-            format_relative_time(&(now - chrono::Duration::weeks(1))),
+            format_relative_time(&(now - SignedDuration::from_hours(7 * 24))),
             "1 week ago"
         );
         assert_eq!(
-            format_relative_time(&(now - chrono::Duration::weeks(3))),
+            format_relative_time(&(now - SignedDuration::from_hours(3 * 7 * 24))),
             "3 weeks ago"
         );
     }
 
     #[test]
     fn test_format_relative_time_months_and_years() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         assert_eq!(
-            format_relative_time(&(now - chrono::Duration::days(45))),
+            format_relative_time(&(now - SignedDuration::from_hours(45 * 24))),
             "1 month ago"
         );
         assert_eq!(
-            format_relative_time(&(now - chrono::Duration::days(400))),
+            format_relative_time(&(now - SignedDuration::from_hours(400 * 24))),
             "1 year ago"
         );
         assert_eq!(
-            format_relative_time(&(now - chrono::Duration::days(800))),
+            format_relative_time(&(now - SignedDuration::from_hours(800 * 24))),
             "2 years ago"
         );
     }
 
     #[test]
     fn test_format_relative_time_future() {
-        let future = Utc::now() + chrono::Duration::hours(1);
+        let future = Timestamp::now() + SignedDuration::from_hours(1);
         assert_eq!(format_relative_time(&future), "just now");
     }
 
@@ -1426,7 +1451,7 @@ mod tests {
         // Create a proper overlay state
         let state = OverlayState {
             name: "test-overlay".to_string(),
-            applied_at: Utc::now(),
+            applied_at: Timestamp::now(),
             source: OverlaySource::local(PathBuf::from("/path")),
             files: vec![
                 FileEntry {
@@ -1698,7 +1723,7 @@ mappings =
         let state = OverlayState {
             name: "test-overlay".to_string(),
             source: OverlaySource::local(PathBuf::from("/source")),
-            applied_at: chrono::Utc::now(),
+            applied_at: Timestamp::now(),
             files: vec![
                 FileEntry {
                     source: PathBuf::from(".envrc"),
@@ -1812,7 +1837,7 @@ directories =
         let state = OverlayState {
             name: "test".to_string(),
             source,
-            applied_at: chrono::Utc::now(),
+            applied_at: Timestamp::now(),
             files: vec![],
             exclusions: vec![],
             removed_at: None,
@@ -1850,7 +1875,7 @@ directories =
         let state = OverlayState {
             name: "test".to_string(),
             source,
-            applied_at: chrono::Utc::now(),
+            applied_at: Timestamp::now(),
             files: vec![],
             exclusions: vec![],
             removed_at: None,
@@ -1888,7 +1913,7 @@ directories =
         let valid_state = OverlayState {
             name: "valid".to_string(),
             source: OverlaySource::local(PathBuf::from("/source")),
-            applied_at: chrono::Utc::now(),
+            applied_at: Timestamp::now(),
             files: vec![],
             exclusions: vec![],
             removed_at: None,
@@ -2263,7 +2288,7 @@ directories =
             OverlaySource::local(PathBuf::from("/source")),
         );
         state.add_exclusion(PathBuf::from("excluded.txt"), EntryType::File);
-        state.removed_at = Some(chrono::Utc::now());
+        state.removed_at = Some(Timestamp::now());
 
         // Save to external state
         save_external_state(temp.path(), "test-overlay", &state).unwrap();
@@ -2293,12 +2318,16 @@ directories =
         // Simulate a state file written before exclusions were added (CCL format)
         let ccl = "\
 name = old-overlay
-applied_at = 2024-01-01T00:00:00Z
+applied_at = 2024-01-01T00:00:00.123400Z
 source =
   type = Local
   path = /old/path
 ";
         let state: OverlayState = sickle::from_str(ccl).unwrap();
+        assert_eq!(
+            format_rfc3339(state.applied_at),
+            "2024-01-01T00:00:00.123400+00:00"
+        );
         assert!(state.exclusions.is_empty());
         assert!(!state.is_excluded(Path::new("anything")));
     }
@@ -2367,7 +2396,7 @@ source =
     fn overlay_state_round_trip_library_source() {
         let state = OverlayState {
             name: "test-overlay".to_string(),
-            applied_at: Utc::now(),
+            applied_at: Timestamp::now(),
             source: OverlaySource::library("test-overlay".to_string()),
             files: vec![FileEntry {
                 source: PathBuf::from(".envrc"),

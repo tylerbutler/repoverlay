@@ -4010,7 +4010,7 @@ esac
                 .stdout(predicate::str::contains(command_target));
             let state_path = ctx
                 .repo_path()
-                .join(format!(".repoverlay/profiles/{profile_name}.{harness}.ccl",));
+                .join(format!(".repoverlay/profiles/{profile_name}.{harness}.ccl"));
             let before = fs::read(&state_path).unwrap();
             let log_before = fs::read(&apm_log).unwrap();
             cmd(&["update", profile_name, "--dry-run"])
@@ -4138,7 +4138,7 @@ esac
             );
             let state_path = ctx
                 .repo_path()
-                .join(format!(".repoverlay/profiles/{profile_name}.{harness}.ccl",));
+                .join(format!(".repoverlay/profiles/{profile_name}.{harness}.ccl"));
             let original_state = fs::read(&state_path).unwrap();
             cmd(&["restore", "--dry-run"])
                 .assert()

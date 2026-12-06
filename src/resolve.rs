@@ -311,7 +311,7 @@ pub(crate) fn resolve_source(
 
             // Phase C: Expand username to username/{default_repo}
             let default_repo = config::default_overlay_repo_name();
-            debug!("expanding one-part reference: {username} -> {username}/{default_repo}",);
+            debug!("expanding one-part reference: {username} -> {username}/{default_repo}");
             resolve_two_part(
                 &username,
                 &default_repo,
@@ -749,10 +749,7 @@ fn select_overlays_interactive(
         .iter()
         .map(|o| {
             let already_applied = normalize_overlay_name(&o.name)
-                .ok()
-                .is_some_and(|normalized| {
-                    applied_overlays.iter().any(|n| n == normalized.as_str())
-                });
+                .is_ok_and(|normalized| applied_overlays.iter().any(|n| n == normalized.as_str()));
             let is_different_repo =
                 repo_identity.is_some_and(|identity| !identity.matches(&o.org, &o.repo));
 

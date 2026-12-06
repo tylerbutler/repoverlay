@@ -119,7 +119,7 @@ mod tests {
     #[test]
     fn overlay_name_eq_str() {
         let name = OverlayName::new("foo");
-        assert!(name == "foo");
+        assert_eq!(name, "foo");
         assert!(name != "bar");
     }
 

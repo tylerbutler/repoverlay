@@ -160,8 +160,7 @@ pub(crate) fn check_library_gitignored(repo_root: &Path, library_path: &Path) ->
         .arg(library_path)
         .current_dir(repo_root)
         .status()
-        .map(|s| s.success()) // exit 0 means the path IS ignored
-        .unwrap_or(false)
+        .is_ok_and(|s| s.success()) // exit 0 means the path IS ignored
 }
 
 /// Ensure the library path is not gitignored.

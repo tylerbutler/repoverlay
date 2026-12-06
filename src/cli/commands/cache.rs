@@ -125,7 +125,7 @@ fn print_cached_github_repositories(repos: &[CachedRepoInfo]) {
             println!("    Commit:  {}", &meta.commit[..12.min(meta.commit.len())]);
             println!(
                 "    Fetched: {}",
-                meta.last_fetched.format("%Y-%m-%d %H:%M UTC")
+                meta.last_fetched.strftime("%Y-%m-%d %H:%M UTC")
             );
         }
         println!("    Path:    {}", repo.path.display());

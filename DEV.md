@@ -2,7 +2,8 @@
 
 ## Prerequisites
 
-- **Rust** 1.91+ (2024 edition) - https://rustup.rs/
+- **Rust** 1.96+ (2024 edition) - https://rustup.rs/. Rustup uses the pinned
+  development toolchain from `rust-toolchain.toml`.
 - **just** - Task runner - https://github.com/casey/just
 - **git** - Required at runtime for GitHub overlay functionality
 - **mise** (optional) - `mise install` provisions the pinned dev tools (`cargo-cyclonedx`, `cargo-dist`, etc.) used by the supply-chain recipes - https://mise.jdx.dev/

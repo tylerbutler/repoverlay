@@ -122,7 +122,10 @@ pub(crate) fn handle_remove(
     items.extend(profiles.iter().map(|profile| SelectableItem {
         id: format!("profile:{}:{}", profile.harness, profile.name),
         label: format!("{} (profile, {})", profile.name, profile.harness),
-        description: Some(format!("Applied {}", profile.applied_at.to_rfc3339())),
+        description: Some(format!(
+            "Applied {}",
+            crate::state::format_rfc3339(profile.applied_at)
+        )),
         preselected: false,
         disabled: false,
     }));
