@@ -54,7 +54,6 @@ pub(crate) fn handle_profile_command(command: ProfileCommand) -> Result<()> {
                 }
                 println!();
             }
-            Ok(())
         }
         ProfileCommand::Show { name, target } => {
             let target = resolve_target(target)?;
@@ -133,7 +132,6 @@ pub(crate) fn handle_profile_command(command: ProfileCommand) -> Result<()> {
                     }
                 }
             }
-            Ok(())
         }
         ProfileCommand::Apply {
             name,
@@ -150,7 +148,6 @@ pub(crate) fn handle_profile_command(command: ProfileCommand) -> Result<()> {
                 crate::profile::ProfileMode::Persistent,
                 None,
             )?;
-            Ok(())
         }
         ProfileCommand::Status { target, harness } => {
             let target = resolve_target(target)?;
@@ -166,7 +163,6 @@ pub(crate) fn handle_profile_command(command: ProfileCommand) -> Result<()> {
             for state in states {
                 println!("{} ({})", state.name.bold(), state.harness);
             }
-            Ok(())
         }
         ProfileCommand::Remove {
             name,
@@ -175,9 +171,9 @@ pub(crate) fn handle_profile_command(command: ProfileCommand) -> Result<()> {
         } => {
             let target = resolve_target(target)?;
             crate::profile_plan::remove_profile(&name, harness, &target)?;
-            Ok(())
         }
     }
+    Ok(())
 }
 
 fn print_list(label: &str, values: &[String]) {

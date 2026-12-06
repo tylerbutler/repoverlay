@@ -377,11 +377,7 @@ pub(crate) fn remove_files_from_overlay(
                 if dir == target {
                     break;
                 }
-                if dir
-                    .read_dir()
-                    .map(|mut d| d.next().is_none())
-                    .unwrap_or(false)
-                {
+                if dir.read_dir().is_ok_and(|mut d| d.next().is_none()) {
                     fs::remove_dir(dir).ok();
                     parent = dir.parent();
                 } else {
@@ -654,7 +650,7 @@ pub(crate) fn add_files_to_overlay(
                 }
 
                 completed.push(RollbackEntry::Directory {
-                    target: target_file.clone(),
+                    target: target_file,
                     overlay: overlay_file,
                 });
 
@@ -702,7 +698,7 @@ pub(crate) fn add_files_to_overlay(
                 }
 
                 completed.push(RollbackEntry::File {
-                    target: target_file.clone(),
+                    target: target_file,
                     overlay: overlay_file,
                     original_content,
                 });

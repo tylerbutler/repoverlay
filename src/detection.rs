@@ -175,10 +175,7 @@ pub(crate) fn detect_directory_children(repo_path: &Path, dir_path: &Path) -> Ve
         .filter_entry(|e| {
             // Skip transient tool state directories at depth 1 (direct children
             // of the AI config dir) to avoid scanning thousands of files.
-            if e.file_type().is_dir() && e.depth() == 1 && should_skip_child_dir(e.file_name()) {
-                return false;
-            }
-            true
+            !(e.file_type().is_dir() && e.depth() == 1 && should_skip_child_dir(e.file_name()))
         })
         .filter_map(Result::ok)
         .map(|entry| {

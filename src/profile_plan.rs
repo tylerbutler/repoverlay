@@ -1770,7 +1770,7 @@ fn copy_tree_preserve(src: &Path, dst: &Path) -> Result<()> {
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
         }
-        let kind = if fs::metadata(src).map(|m| m.is_dir()).unwrap_or(false) {
+        let kind = if fs::metadata(src).is_ok_and(|m| m.is_dir()) {
             crate::fs_util::SymlinkKind::Dir
         } else {
             crate::fs_util::SymlinkKind::File
