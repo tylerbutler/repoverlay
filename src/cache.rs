@@ -3,8 +3,8 @@
 //! Handles downloading, caching, and updating GitHub repositories for use as overlays.
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
 use directories::ProjectDirs;
+use jiff::Timestamp;
 use log::{debug, trace, warn};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
@@ -44,7 +44,7 @@ pub(crate) struct CacheMeta {
     /// The clone URL
     pub(crate) clone_url: String,
     /// When the cache was last fetched
-    pub(crate) last_fetched: DateTime<Utc>,
+    pub(crate) last_fetched: Timestamp,
     /// The git ref that was requested
     pub(crate) requested_ref: String,
     /// The resolved commit SHA
@@ -60,7 +60,7 @@ pub(crate) struct CachedOverlay {
     pub(crate) commit: String,
     /// When the cache was created/updated
     #[allow(dead_code)]
-    pub(crate) cached_at: DateTime<Utc>,
+    pub(crate) cached_at: Timestamp,
 }
 
 /// Information about a cached repository.
@@ -200,7 +200,7 @@ impl CacheManager {
         };
 
         let commit = self.get_current_commit(&repo_path)?;
-        let cached_at = Utc::now();
+        let cached_at = Timestamp::now();
 
         // Save cache metadata
         self.save_meta(&repo_path, source, &commit)?;
@@ -356,7 +356,7 @@ impl CacheManager {
     fn save_meta(&self, repo_path: &Path, source: &GitHubSource, commit: &str) -> Result<()> {
         let meta = CacheMeta {
             clone_url: source.clone_url(),
-            last_fetched: Utc::now(),
+            last_fetched: Timestamp::now(),
             requested_ref: source.git_ref.as_str().to_string(),
             commit: commit.to_string(),
         };
@@ -771,7 +771,7 @@ mod tests {
     fn test_cache_meta_roundtrip() {
         let meta = CacheMeta {
             clone_url: "https://github.com/owner/repo.git".to_string(),
-            last_fetched: Utc::now(),
+            last_fetched: Timestamp::now(),
             requested_ref: "main".to_string(),
             commit: "abc123def456789012345678901234567890abcdef".to_string(),
         };
@@ -831,7 +831,7 @@ mod tests {
 
         let meta = CacheMeta {
             clone_url: "https://github.com/owner/repo.git".to_string(),
-            last_fetched: Utc::now(),
+            last_fetched: Timestamp::now(),
             requested_ref: "main".to_string(),
             commit: "abc123".to_string(),
         };

@@ -159,7 +159,7 @@ pub(crate) fn run_ephemeral_profiles(
             locks.push(claim_profile_lock(&target, profile, harness)?);
             let session_id = format!(
                 "{}-{}-{}",
-                chrono::Utc::now().format("%Y%m%d%H%M%S"),
+                jiff::Timestamp::now().strftime("%Y%m%d%H%M%S"),
                 harness,
                 profile
             );

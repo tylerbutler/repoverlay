@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
+use jiff::Timestamp;
 use log::warn;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -255,7 +255,7 @@ fn apply_profile_config_with_harness_home(
         harness,
         mode,
         session_id,
-        applied_at: Utc::now(),
+        applied_at: Timestamp::now(),
         profile_fingerprint: format!("sickle-hash:{}", simple_profile_fingerprint(profile)),
         overlays: Vec::new(),
         files: Vec::new(),
@@ -2074,7 +2074,7 @@ struct ProfileSnapshot {
     mode: ProfileMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session_id: Option<String>,
-    applied_at: chrono::DateTime<chrono::Utc>,
+    applied_at: Timestamp,
     profile_fingerprint: String,
     #[serde(default)]
     plugins: Vec<crate::profile::ProfilePluginEntry>,
@@ -2090,7 +2090,7 @@ struct ProfileSnapshot {
     actions: Vec<SnapshotAction>,
     /// Set when the profile was removed; such snapshots are skipped by restore.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    removed_at: Option<chrono::DateTime<chrono::Utc>>,
+    removed_at: Option<Timestamp>,
 }
 
 /// A resolved, self-contained profile action. `WriteFile`/`PlacePluginDir`
@@ -2248,7 +2248,7 @@ pub(crate) fn remove_external_profile_snapshot(
     let content = fs::read_to_string(&manifest)?;
     match serde_json::from_str::<ProfileSnapshot>(&content) {
         Ok(mut snapshot) => {
-            snapshot.removed_at = Some(chrono::Utc::now());
+            snapshot.removed_at = Some(Timestamp::now());
             let updated = serde_json::to_string_pretty(&snapshot)
                 .context("Failed to serialize profile snapshot")?;
             crate::state::atomic_write(&manifest, &updated)
@@ -3028,7 +3028,7 @@ profiles =
                 harness: AgentHarness::Copilot,
                 mode: ProfileMode::Persistent,
                 session_id: None,
-                applied_at: Utc::now(),
+                applied_at: Timestamp::now(),
                 profile_fingerprint: "test".to_string(),
                 overlays: Vec::new(),
                 files: vec![ProfileFileEntry {

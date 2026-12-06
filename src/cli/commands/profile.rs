@@ -105,7 +105,10 @@ pub(crate) fn handle_profile_command(command: ProfileCommand) -> Result<()> {
                     crate::profile::ProfileMode::Ephemeral => "ephemeral",
                 };
                 println!("  Applied: {} ({mode})", state.harness);
-                println!("    Applied at: {}", state.applied_at.to_rfc3339());
+                println!(
+                    "    Applied at: {}",
+                    crate::state::format_rfc3339(state.applied_at)
+                );
                 match state.apm {
                     Some(crate::profile::ApmProfileSource::Package { reference }) => {
                         println!("    APM package: {reference}");

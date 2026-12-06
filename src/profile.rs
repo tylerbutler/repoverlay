@@ -1,7 +1,7 @@
 //! Profile configuration, merge rules, and state metadata.
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -395,7 +395,7 @@ pub(crate) struct ProfileState {
     pub(crate) mode: ProfileMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) session_id: Option<String>,
-    pub(crate) applied_at: DateTime<Utc>,
+    pub(crate) applied_at: Timestamp,
     pub(crate) profile_fingerprint: String,
     #[serde(default)]
     pub(crate) overlays: Vec<String>,
@@ -612,7 +612,7 @@ profiles =
             harness: AgentHarness::Copilot,
             mode: ProfileMode::Persistent,
             session_id: None,
-            applied_at: Utc::now(),
+            applied_at: Timestamp::now(),
             profile_fingerprint: "sickle-hash:test".to_string(),
             overlays: vec!["rust-base".to_string()],
             files: Vec::new(),
@@ -636,7 +636,7 @@ profiles =
             harness: AgentHarness::Copilot,
             mode: ProfileMode::Persistent,
             session_id: None,
-            applied_at: Utc::now(),
+            applied_at: Timestamp::now(),
             profile_fingerprint: "sickle-hash:test".to_string(),
             overlays: Vec::new(),
             files: Vec::new(),

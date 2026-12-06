@@ -164,7 +164,7 @@ pub(crate) fn show_status_json(target: &Path, filter_name: Option<&str>) -> Resu
 
         overlays.push(JsonStatusOverlay {
             name: state.name.clone(),
-            applied_at: state.applied_at.to_rfc3339(),
+            applied_at: crate::state::format_rfc3339(state.applied_at),
             source: source_to_json(&state.source),
             files,
         });
@@ -176,7 +176,7 @@ pub(crate) fn show_status_json(target: &Path, filter_name: Option<&str>) -> Resu
             name: state.name,
             harness: state.harness,
             mode: state.mode,
-            applied_at: state.applied_at.to_rfc3339(),
+            applied_at: crate::state::format_rfc3339(state.applied_at),
             overlays: state.overlays,
             files: state
                 .files
@@ -352,7 +352,7 @@ pub(crate) fn show_status(target: &Path, filter_name: Option<&str>) -> Result<()
             );
             println!(
                 "    Updated: {}",
-                profile.applied_at.format("%Y-%m-%d %H:%M:%S UTC")
+                profile.applied_at.strftime("%Y-%m-%d %H:%M:%S UTC")
             );
             println!("    Files:   {}", profile.files.len());
             for entry in profile.files {
@@ -430,7 +430,7 @@ pub(crate) fn show_single_overlay_status(target: &Path, name: &str) -> Result<()
 
     println!(
         "    Updated: {}",
-        state.applied_at.format("%Y-%m-%d %H:%M:%S UTC")
+        state.applied_at.strftime("%Y-%m-%d %H:%M:%S UTC")
     );
     println!("    Files:   {}", state.file_count());
 
