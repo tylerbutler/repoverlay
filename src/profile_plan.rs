@@ -2044,14 +2044,7 @@ fn merge_json_value(target: &Path, value: &Value, owned_paths: &[String]) -> Res
 }
 
 fn simple_profile_fingerprint(profile: &crate::profile::ProfileConfig) -> u64 {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-
-    let mut hasher = DefaultHasher::new();
-    sickle::to_string(profile)
-        .unwrap_or_default()
-        .hash(&mut hasher);
-    hasher.finish()
+    crate::state::stable_hash(sickle::to_string(profile).unwrap_or_default().as_bytes())
 }
 
 // ---------------------------------------------------------------------------

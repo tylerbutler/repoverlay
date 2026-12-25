@@ -597,14 +597,78 @@ pub(crate) fn external_state_dir() -> Result<PathBuf> {
 
 /// Get the external state directory for a specific target repository.
 ///
-/// Uses a hash of the canonical target path to create a unique directory.
+/// Uses a stable hash of the canonical target path to create a unique directory,
+/// migrating a directory left by the old `DefaultHasher` key when one exists.
 pub(crate) fn external_state_dir_for_target(target: &Path) -> Result<PathBuf> {
     let base = external_state_dir()?;
     let canonical = target
         .canonicalize()
         .unwrap_or_else(|_| target.to_path_buf());
-    let target_hash = hash_path(&canonical);
-    Ok(base.join(target_hash))
+    let dir = base.join(hash_path(&canonical));
+    migrate_state_dir(&base, &canonical, &dir);
+    Ok(dir)
+}
+
+/// Move an older state directory for *canonical* to *current*.
+///
+/// The key used to be `DefaultHasher`, whose output is not stable across Rust
+/// releases. Try that key first, then fall back to the `.target_path` marker
+/// written by `save_external_state` so directories from another toolchain are
+/// found as well. A marker for a different repository is never moved.
+fn migrate_state_dir(base: &Path, canonical: &Path, current: &Path) {
+    if current.exists() {
+        return;
+    }
+    let legacy = base.join(legacy_hash_path(canonical));
+    if legacy != current && legacy.is_dir() && marker_matches(&legacy, canonical) != Some(false) {
+        move_state_dir(&legacy, current, canonical);
+        return;
+    }
+    let Ok(entries) = fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == current || !path.is_dir() || marker_matches(&path, canonical) != Some(true) {
+            continue;
+        }
+        move_state_dir(&path, current, canonical);
+        if current.exists() {
+            break;
+        }
+    }
+}
+
+fn move_state_dir(from: &Path, to: &Path, canonical: &Path) {
+    match fs::rename(from, to) {
+        Ok(()) => {
+            let marker = to.join(".target_path");
+            if !marker.exists() {
+                let _ = atomic_write(&marker, &canonical.display().to_string());
+            }
+        }
+        Err(err) if to.exists() => debug!(
+            "External state directory {} was migrated concurrently: {err}",
+            from.display()
+        ),
+        Err(err) => warn!(
+            "Failed to migrate external state directory {} to {}: {err}",
+            from.display(),
+            to.display()
+        ),
+    }
+}
+
+fn marker_matches(dir: &Path, canonical: &Path) -> Option<bool> {
+    let recorded = fs::read_to_string(dir.join(".target_path")).ok()?;
+    let recorded = PathBuf::from(recorded);
+    // A relative marker was recorded from a working directory that is no
+    // longer known, so it cannot identify or rule out the repository.
+    if !recorded.is_absolute() {
+        return None;
+    }
+    let recorded = recorded.canonicalize().unwrap_or(recorded);
+    Some(recorded == canonical)
 }
 
 pub(crate) fn atomic_write(path: &Path, content: &str) -> Result<()> {
@@ -733,8 +797,24 @@ pub(crate) fn load_external_exclusions(
     }
 }
 
+/// FNV-1a over *bytes*. The algorithm is fixed so keys do not change between
+/// Rust releases.
+pub(crate) fn stable_hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 /// Hash a path to create a unique identifier.
 fn hash_path(path: &Path) -> String {
+    format!("{:016x}", stable_hash(path.to_string_lossy().as_bytes()))
+}
+
+/// The old `DefaultHasher` key, kept only to find directories to migrate.
+fn legacy_hash_path(path: &Path) -> String {
     let mut hasher = DefaultHasher::new();
     path.to_string_lossy().hash(&mut hasher);
     format!("{:016x}", hasher.finish())
@@ -1223,6 +1303,112 @@ mod tests {
         let hash1 = hash_path(path);
         let hash2 = hash_path(path);
         assert_eq!(hash1, hash2);
+    }
+
+    #[test]
+    fn stable_hash_matches_fnv1a_vectors() {
+        assert_eq!(stable_hash(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(stable_hash(b"foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    #[test]
+    fn test_hash_path_uses_stable_hash() {
+        assert_eq!(hash_path(Path::new("/test/path")), "68b6ca55fe0ec15c");
+    }
+
+    #[test]
+    fn migrates_default_hasher_state_directory() {
+        let temp = TempDir::new().unwrap();
+        let base = temp.path().join("applied");
+        let target = temp.path().join("repo");
+        fs::create_dir_all(&target).unwrap();
+        let canonical = target.canonicalize().unwrap();
+        let current = base.join(hash_path(&canonical));
+        let legacy = base.join(legacy_hash_path(&canonical));
+        fs::create_dir_all(&legacy).unwrap();
+        // Older builds could record the target as a relative path.
+        atomic_write(&legacy.join(".target_path"), ".").unwrap();
+        atomic_write(&legacy.join("overlay.ccl"), "saved state").unwrap();
+
+        migrate_state_dir(&base, &canonical, &current);
+
+        assert!(!legacy.exists());
+        assert_eq!(
+            fs::read_to_string(current.join("overlay.ccl")).unwrap(),
+            "saved state"
+        );
+    }
+
+    #[test]
+    fn migrates_marked_state_directory_with_unknown_hash() {
+        let temp = TempDir::new().unwrap();
+        let base = temp.path().join("applied");
+        let target = temp.path().join("repo");
+        fs::create_dir_all(&target).unwrap();
+        let canonical = target.canonicalize().unwrap();
+        let current = base.join(hash_path(&canonical));
+        let older = base.join("0000000000000001");
+        fs::create_dir_all(older.join("profiles/rust-dev.copilot")).unwrap();
+        atomic_write(&older.join(".target_path"), &target.display().to_string()).unwrap();
+        atomic_write(&older.join("profiles/rust-dev.copilot/snapshot.json"), "{}").unwrap();
+
+        migrate_state_dir(&base, &canonical, &current);
+
+        assert!(!older.exists());
+        assert_eq!(
+            fs::read_to_string(current.join("profiles/rust-dev.copilot/snapshot.json")).unwrap(),
+            "{}"
+        );
+    }
+
+    #[test]
+    fn migration_skips_state_directory_for_another_repository() {
+        let temp = TempDir::new().unwrap();
+        let base = temp.path().join("applied");
+        let target = temp.path().join("repo");
+        let other = temp.path().join("other");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let canonical = target.canonicalize().unwrap();
+        let current = base.join(hash_path(&canonical));
+        let other_dir = base.join(hash_path(&other.canonicalize().unwrap()));
+        let legacy = base.join(legacy_hash_path(&canonical));
+        for dir in [&other_dir, &legacy] {
+            fs::create_dir_all(dir).unwrap();
+            atomic_write(&dir.join(".target_path"), &other.display().to_string()).unwrap();
+        }
+
+        migrate_state_dir(&base, &canonical, &current);
+
+        assert!(!current.exists());
+        assert!(other_dir.exists());
+        assert!(legacy.exists());
+    }
+
+    #[test]
+    fn migration_keeps_existing_current_state_directory() {
+        let temp = TempDir::new().unwrap();
+        let base = temp.path().join("applied");
+        let target = temp.path().join("repo");
+        fs::create_dir_all(&target).unwrap();
+        let canonical = target.canonicalize().unwrap();
+        let current = base.join(hash_path(&canonical));
+        let legacy = base.join(legacy_hash_path(&canonical));
+        fs::create_dir_all(&current).unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+        atomic_write(&current.join("overlay.ccl"), "current").unwrap();
+        atomic_write(&legacy.join("overlay.ccl"), "legacy").unwrap();
+
+        migrate_state_dir(&base, &canonical, &current);
+
+        assert_eq!(
+            fs::read_to_string(current.join("overlay.ccl")).unwrap(),
+            "current"
+        );
+        assert_eq!(
+            fs::read_to_string(legacy.join("overlay.ccl")).unwrap(),
+            "legacy"
+        );
     }
 
     #[test]

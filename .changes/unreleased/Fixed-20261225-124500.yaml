@@ -1,0 +1,9 @@
+kind: Fixed
+body: |-
+    Keep external state and profile fingerprints stable across Rust releases
+
+    Hash target paths with FNV-1a instead of DefaultHasher, and migrate
+    existing state directories (including profile snapshots and APM
+    artifacts) to the new key on first use.
+time: 2026-12-25T12:45:00+00:00
+component: fixes
