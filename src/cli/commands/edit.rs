@@ -290,13 +290,17 @@ pub(crate) fn remove_files_from_overlay(
         })
         .collect();
 
+    // Resolve each requested path to the state entry it matched, using the same
+    // separator normalization as the comparison, so the removal below works on
+    // the stored target instead of looking the path up a second time.
+    let mut matched: Vec<PathBuf> = Vec::with_capacity(files.len());
     for file in &files {
         let file_normalized = file.to_string_lossy().replace('\\', "/");
-        if !state
+        let entry = state
             .file_entries()
             .iter()
-            .any(|e| e.target.to_string_lossy().replace('\\', "/") == file_normalized)
-        {
+            .find(|e| e.target.to_string_lossy().replace('\\', "/") == file_normalized);
+        let Some(entry) = entry else {
             let managed: Vec<String> = state
                 .file_entries()
                 .iter()
@@ -309,8 +313,10 @@ pub(crate) fn remove_files_from_overlay(
                 normalized_name,
                 managed.join(", ")
             );
-        }
+        };
+        matched.push(entry.target.clone());
     }
+    let files = matched;
 
     println!(
         "{} files from overlay: {}",
@@ -333,14 +339,20 @@ pub(crate) fn remove_files_from_overlay(
     for file in &files {
         let file_path = target.join(file);
 
-        // Capture entry type before removing from state — validation above
-        // guarantees the entry exists, so expect() is safe here.
-        let entry_type = state
+        // Capture entry type before removing from state. `files` holds the
+        // stored targets resolved during validation above.
+        let Some(entry_type) = state
             .file_entries()
             .iter()
             .find(|e| e.target == *file)
-            .expect("validated file must exist in state")
-            .entry_type;
+            .map(|e| e.entry_type)
+        else {
+            bail!(
+                "File '{}' is no longer managed by overlay '{}'.",
+                file.display(),
+                normalized_name
+            );
+        };
 
         if file_path.exists() || file_path.is_symlink() {
             if entry_type == EntryType::Directory {

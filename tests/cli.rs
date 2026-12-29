@@ -8900,3 +8900,34 @@ profiles =
         .stderr(predicate::str::contains("plugin resolution failed"));
     assert_eq!(fs::read_to_string(&placed).unwrap(), "# v2");
 }
+
+#[cfg(unix)]
+#[test]
+fn edit_remove_with_backslash_path_does_not_panic() {
+    // Regression test for #515: validation compares paths with '\\' normalized
+    // to '/', but the removal step looked the raw path up again and panicked.
+    let ctx = TestContext::new().with_overlay(&[("sub/f.txt", "x")]);
+
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", ctx.overlay_source()])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .args(["--name", "t"])
+        .assert()
+        .success();
+    assert!(ctx.is_symlink("sub/f.txt"));
+
+    cargo_bin_cmd!("repoverlay")
+        .args(["edit", "remove", "t", r"sub\f.txt"])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("panicked").not());
+
+    // The matched entry (sub/f.txt) is removed from the overlay.
+    assert!(
+        ctx.repo_path()
+            .join("sub/f.txt")
+            .symlink_metadata()
+            .is_err()
+    );
+}
