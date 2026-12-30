@@ -469,6 +469,32 @@ mod tests {
         }
 
         #[test]
+        fn preserves_hard_linked_files() {
+            let source = TempDir::new().unwrap();
+            let output = TempDir::new().unwrap();
+            fs::create_dir_all(source.path().join("dir")).unwrap();
+            fs::create_dir_all(output.path().join("dir")).unwrap();
+
+            for path in ["file.txt", "dir/nested.txt"] {
+                fs::write(source.path().join(path), "content").unwrap();
+                fs::hard_link(source.path().join(path), output.path().join(path)).unwrap();
+            }
+
+            let copied = copy_files_to_overlay(
+                source.path(),
+                output.path(),
+                &[PathBuf::from("file.txt"), PathBuf::from("dir")],
+            )
+            .unwrap();
+
+            assert_eq!(copied.len(), 2);
+            for path in ["file.txt", "dir/nested.txt"] {
+                assert_eq!(fs::read_to_string(source.path().join(path)).unwrap(), "content");
+                assert_eq!(fs::read_to_string(output.path().join(path)).unwrap(), "content");
+            }
+        }
+
+        #[test]
         fn creates_parent_directories() {
             let source = TempDir::new().unwrap();
             let output = TempDir::new().unwrap();
