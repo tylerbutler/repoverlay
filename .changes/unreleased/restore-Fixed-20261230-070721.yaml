@@ -1,0 +1,4 @@
+component: restore
+kind: Fixed
+body: Restore now fails on conflicts by default instead of overwriting user files; use --force to overwrite, --skip-conflicts to skip, or --interactive to choose.
+time: 2026-12-30T07:07:21.795535973Z

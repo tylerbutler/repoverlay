@@ -158,6 +158,8 @@ pub(crate) struct ApplyOptions {
     pub(crate) update_cache: bool,
     /// Replace an existing application during restore/update, checking profile locks.
     pub(crate) reapply: bool,
+    /// External state used to recognize links during restore.
+    pub(crate) restore_state: Option<OverlayState>,
     /// How conflicts with existing files and overlays are handled.
     pub(crate) conflict_strategy: ConflictStrategy,
     /// Merge JSON files on conflict instead of failing.
@@ -610,6 +612,55 @@ fn link_entry(
     }
 }
 
+fn restore_owned_link(
+    state: Option<&OverlayState>,
+    source: &Path,
+    source_entry: &Path,
+    target: &Path,
+    rel: &Path,
+) -> Result<bool> {
+    let Some(state) = state else {
+        return Ok(false);
+    };
+    if !state
+        .files
+        .iter()
+        .any(|entry| entry.target == rel && entry.link_type == LinkType::Symlink)
+    {
+        return Ok(false);
+    }
+    remove::validate_removal_target(target, rel)?;
+    let path = target.join(rel);
+    if !path.is_symlink() {
+        return Ok(false);
+    }
+    let link = fs::read_link(&path)?;
+    let link = if link.is_absolute() {
+        link
+    } else {
+        path.parent().unwrap_or(target).join(link)
+    };
+    let link = link.canonicalize().unwrap_or(link);
+    let source = source.canonicalize()?;
+    let source_entry = source_entry
+        .canonicalize()
+        .unwrap_or_else(|_| source_entry.to_path_buf());
+    Ok((link.starts_with(source) || link == source_entry)
+        && !link
+            .components()
+            .any(|part| part == std::path::Component::ParentDir))
+}
+
+fn restore_mergeable(target: &Path, source: &Path, rel: &Path, merge: bool) -> bool {
+    merge
+        && is_json_file(rel)
+        && !target.is_symlink()
+        && [target, source].iter().all(|path| {
+            fs::read(path)
+                .is_ok_and(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).is_ok())
+        })
+}
+
 /// Apply a single resolved overlay to a target repository.
 ///
 /// This contains the core overlay application logic, separated from source resolution
@@ -667,7 +718,7 @@ pub(crate) fn apply_resolved_overlay(
     // Check if this specific overlay already exists
     let overlays_dir = target.join(STATE_DIR).join(OVERLAYS_DIR);
     let overlay_state_path = overlays_dir.join(format!("{normalized_name}.ccl"));
-    if overlay_state_path.exists() {
+    if overlay_state_path.exists() && options.restore_state.is_none() {
         if options.reapply {
             remove::remove_overlay_for_reapply(target, &normalized_name)?;
         } else {
@@ -690,17 +741,17 @@ pub(crate) fn apply_resolved_overlay(
     }
 
     // Load all existing overlay targets to check for conflicts
-    let existing_targets = load_all_overlay_targets(target)?;
+    let mut existing_targets = load_all_overlay_targets(target)?;
+    if options.restore_state.is_some() {
+        existing_targets.retain(|_, owner| owner != &overlay_name);
+    }
 
     println!("{} overlay: {}", "Applying".green().bold(), overlay_name);
 
     // Collect files to overlay and build state
     let mut state = OverlayState::new(overlay_name.clone(), resolved.source_info.clone());
     let mut exclude_entries: Vec<String> = Vec::new();
-    // Track files/directories created during this call so a partial failure
-    // (before state is persisted) can be rolled back automatically.
-    let mut apply_guard = OverlayApplyGuard::new(target, &normalized_name);
-
+    let mut skipped = Vec::new();
     // Load exclusions from previous external state (survives remove/reapply cycles)
     let previous_exclusions =
         crate::state::load_external_exclusions(target, &normalized_name).unwrap_or_default();
@@ -725,6 +776,81 @@ pub(crate) fn apply_resolved_overlay(
         },
         |comp| comp.directories.clone(),
     );
+
+    let file_entries: Vec<(PathBuf, PathBuf, String)> = composition.as_ref().map_or_else(
+        || {
+            collect_overlay_files(source, &config)
+                .into_iter()
+                .map(|(rel_path, target_rel)| (source.join(&rel_path), rel_path, target_rel))
+                .collect()
+        },
+        |comp| {
+            comp.files
+                .iter()
+                .map(|f| {
+                    (
+                        f.source_abs.clone(),
+                        f.source_rel.clone(),
+                        f.target_rel.clone(),
+                    )
+                })
+                .collect()
+        },
+    );
+
+    if options.restore_state.is_some() && conflict_strategy == ConflictStrategy::Fail {
+        for (rel, source_path, entry_type) in dir_entries
+            .iter()
+            .filter(|(_, path)| path.is_dir())
+            .map(|(rel, path)| (Path::new(rel), path.as_path(), EntryType::Directory))
+            .chain(
+                file_entries
+                    .iter()
+                    .map(|(path, _, rel)| (Path::new(rel), path.as_path(), EntryType::File)),
+            )
+        {
+            if state.is_excluded(rel) {
+                continue;
+            }
+            let path = target.join(rel);
+            let mergeable =
+                entry_type == EntryType::File && restore_mergeable(&path, source_path, rel, merge);
+            if let Some((existing, owner)) = find_overlapping_target(rel, &existing_targets)
+                && !(Path::new(existing) == rel && mergeable)
+            {
+                resolve_cross_overlay_conflict(
+                    rel,
+                    &target.join(rel),
+                    source_path,
+                    owner,
+                    conflict_strategy,
+                    entry_type,
+                )?;
+            }
+            if (path.exists() || path.is_symlink())
+                && !restore_owned_link(
+                    options.restore_state.as_ref(),
+                    source,
+                    source_path,
+                    target,
+                    rel,
+                )?
+                && !mergeable
+            {
+                resolve_existing_path_conflict(
+                    rel,
+                    &path,
+                    source_path,
+                    conflict_strategy,
+                    entry_type,
+                )?;
+            }
+        }
+    }
+
+    // Track files/directories created during this call so a partial failure
+    // (before state is persisted) can be rolled back automatically.
+    let mut apply_guard = OverlayApplyGuard::new(target, &normalized_name);
 
     // Process directories first (symlink as units)
     for (dir_name, source_dir) in &dir_entries {
@@ -783,14 +909,44 @@ pub(crate) fn apply_resolved_overlay(
                 conflict_strategy,
                 EntryType::Directory,
             )? {
-                ConflictOutcome::Skip => continue,
+                ConflictOutcome::Skip => {
+                    skipped.push(dir_path.clone());
+                    continue;
+                }
                 // Cross-overlay conflicts never proceed; arm kept for exhaustiveness.
                 ConflictOutcome::Proceed => {}
             }
         }
 
+        let owned_link = restore_owned_link(
+            options.restore_state.as_ref(),
+            source,
+            &source_dir,
+            target,
+            &dir_path,
+        )?;
+        if owned_link && target_dir.canonicalize().ok() == source_dir.canonicalize().ok() {
+            state.add_file(FileEntry {
+                source: dir_path.clone(),
+                target: dir_path.clone(),
+                link_type,
+                entry_type: EntryType::Directory,
+            });
+            exclude_entries.push(format!(
+                "{}/",
+                dir_path.to_string_lossy().replace('\\', "/")
+            ));
+            continue;
+        }
+        if owned_link {
+            #[cfg(unix)]
+            fs::remove_file(&target_dir)?;
+            #[cfg(windows)]
+            fs::remove_dir(&target_dir)?;
+        }
+
         // Check for conflicts with existing files/dirs in repo
-        if target_dir.exists() {
+        if target_dir.exists() || target_dir.is_symlink() {
             match resolve_existing_path_conflict(
                 &dir_path,
                 &target_dir,
@@ -798,20 +954,36 @@ pub(crate) fn apply_resolved_overlay(
                 conflict_strategy,
                 EntryType::Directory,
             )? {
-                ConflictOutcome::Skip => continue,
+                ConflictOutcome::Skip => {
+                    skipped.push(dir_path.clone());
+                    continue;
+                }
                 ConflictOutcome::Proceed => {
-                    validate_managed_target_path(target, &dir_path)?;
+                    if options.restore_state.is_some() {
+                        remove::validate_removal_target(target, &dir_path)?;
+                    } else {
+                        validate_managed_target_path(target, &dir_path)?;
+                    }
                     eprintln!(
                         "  {} Overwriting existing directory: {}",
                         "Force:".yellow(),
                         dir_path.display()
                     );
-                    fs::remove_dir_all(&target_dir).with_context(|| {
-                        format!(
-                            "Failed to remove existing directory: {}",
-                            target_dir.display()
-                        )
-                    })?;
+                    if target_dir.is_symlink() {
+                        #[cfg(unix)]
+                        fs::remove_file(&target_dir)?;
+                        #[cfg(windows)]
+                        fs::remove_dir(&target_dir)?;
+                    } else if target_dir.is_dir() {
+                        fs::remove_dir_all(&target_dir).with_context(|| {
+                            format!(
+                                "Failed to remove existing directory: {}",
+                                target_dir.display()
+                            )
+                        })?;
+                    } else {
+                        fs::remove_file(&target_dir)?;
+                    }
                 }
             }
         }
@@ -840,28 +1012,6 @@ pub(crate) fn apply_resolved_overlay(
         let exclude_path = format!("{}/", dir_path.to_string_lossy().replace('\\', "/"));
         exclude_entries.push(exclude_path);
     }
-
-    // Build the file list from composition or direct collection
-    let file_entries: Vec<(PathBuf, PathBuf, String)> = composition.as_ref().map_or_else(
-        || {
-            collect_overlay_files(source, &config)
-                .into_iter()
-                .map(|(rel_path, target_rel)| (source.join(&rel_path), rel_path, target_rel))
-                .collect()
-        },
-        |comp| {
-            comp.files
-                .iter()
-                .map(|f| {
-                    (
-                        f.source_abs.clone(),
-                        f.source_rel.clone(),
-                        f.target_rel.clone(),
-                    )
-                })
-                .collect()
-        },
-    );
 
     for (source_file, rel_path, target_rel_str) in &file_entries {
         let rel_str = rel_path.to_string_lossy().to_string();
@@ -908,10 +1058,34 @@ pub(crate) fn apply_resolved_overlay(
                 conflict_strategy,
                 EntryType::File,
             )? {
-                ConflictOutcome::Skip => continue,
+                ConflictOutcome::Skip => {
+                    skipped.push(target_rel.clone());
+                    continue;
+                }
                 // Cross-overlay conflicts never proceed; arm kept for exhaustiveness.
                 ConflictOutcome::Proceed => {}
             }
+        }
+
+        let owned_link = restore_owned_link(
+            options.restore_state.as_ref(),
+            source,
+            &source_file,
+            target,
+            &target_rel,
+        )?;
+        if owned_link && target_file.canonicalize().ok() == source_file.canonicalize().ok() {
+            state.add_file(FileEntry {
+                source: rel_path.clone(),
+                target: target_rel.clone(),
+                link_type,
+                entry_type: EntryType::File,
+            });
+            exclude_entries.push(target_rel.to_string_lossy().replace('\\', "/"));
+            continue;
+        }
+        if owned_link {
+            fs::remove_file(&target_file)?;
         }
 
         // Check for conflicts with existing files in repo
@@ -938,9 +1112,17 @@ pub(crate) fn apply_resolved_overlay(
                 conflict_strategy,
                 EntryType::File,
             )? {
-                ConflictOutcome::Skip => continue,
+                ConflictOutcome::Skip => {
+                    skipped.push(target_rel.clone());
+                    continue;
+                }
                 ConflictOutcome::Proceed => {
-                    validate_managed_target_path(target, &target_rel).with_context(|| {
+                    let validation = if options.restore_state.is_some() {
+                        remove::validate_removal_target(target, &target_rel)
+                    } else {
+                        validate_managed_target_path(target, &target_rel)
+                    };
+                    validation.with_context(|| {
                         format!(
                             "Unsafe target path for mapping '{}' -> '{}': target paths must stay within the repository and must not contain symlinks",
                             rel_str,
@@ -952,9 +1134,16 @@ pub(crate) fn apply_resolved_overlay(
                         "Force:".yellow(),
                         target_rel.display()
                     );
-                    fs::remove_file(&target_file).with_context(|| {
-                        format!("Failed to remove existing file: {}", target_file.display())
-                    })?;
+                    if options.restore_state.is_some()
+                        && target_file.is_dir()
+                        && !target_file.is_symlink()
+                    {
+                        fs::remove_dir_all(&target_file)?;
+                    } else {
+                        fs::remove_file(&target_file).with_context(|| {
+                            format!("Failed to remove existing file: {}", target_file.display())
+                        })?;
+                    }
                 }
             }
         }
@@ -998,6 +1187,10 @@ pub(crate) fn apply_resolved_overlay(
     }
 
     if state.file_count() == 0 {
+        if options.restore_state.is_some() && !skipped.is_empty() {
+            apply_guard.commit();
+            return Ok(());
+        }
         bail!("No files found in overlay source: {}", source.display());
     }
 
@@ -1027,7 +1220,17 @@ pub(crate) fn apply_resolved_overlay(
     apply_guard.commit();
 
     // Save external backup for restore capability
-    if let Err(e) = save_external_state(target, &normalized_name, &state) {
+    let mut backup = state.clone();
+    if let Some(previous) = &options.restore_state {
+        backup.files.extend(
+            previous
+                .files
+                .iter()
+                .filter(|entry| skipped.contains(&entry.target))
+                .cloned(),
+        );
+    }
+    if let Err(e) = save_external_state(target, &normalized_name, &backup) {
         eprintln!(
             "  {} Could not save external backup: {}",
             "Warning:".yellow(),
