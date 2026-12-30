@@ -321,6 +321,12 @@ pub(crate) fn remove_files_from_overlay(
     }
     let files = matched;
 
+    // State files can be edited and directories swapped for symlinks, so check
+    // every path stays inside the repository before deleting any of them.
+    for file in &files {
+        crate::remove::validate_removal_target(&target, file)?;
+    }
+
     println!(
         "{} files from overlay: {}",
         "Removing".red().bold(),

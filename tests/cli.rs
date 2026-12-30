@@ -8154,6 +8154,88 @@ fn move_force_overwrites() {
     );
 }
 
+/// Applies an overlay as `ov` and creates an existing `ov` destination holding
+/// `old.txt`. Returns the source and the destination's parent directory.
+fn setup_force_move(ctx: &TestContext) -> (tempfile::TempDir, tempfile::TempDir) {
+    let source = create_overlay_dir(&[("new.txt", "new")]);
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", source.path().to_str().unwrap()])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .args(["--name", "ov"])
+        .assert()
+        .success();
+
+    let dest = tempfile::TempDir::new().unwrap();
+    fs::create_dir(dest.path().join("ov")).unwrap();
+    fs::write(dest.path().join("ov/old.txt"), "keep me").unwrap();
+    (source, dest)
+}
+
+fn force_move(ctx: &TestContext, dest: &std::path::Path) -> assert_cmd::assert::Assert {
+    cargo_bin_cmd!("repoverlay")
+        .args(["move", "ov", "--force"])
+        .args(["--to", dest.to_str().unwrap()])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .assert()
+}
+
+fn dir_entry_names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn move_force_replaces_destination_without_leftovers() {
+    let ctx = TestContext::new();
+    let (source, dest) = setup_force_move(&ctx);
+
+    force_move(&ctx, dest.path()).success();
+
+    assert_eq!(dir_entry_names(dest.path()), ["ov"]);
+    assert_eq!(dir_entry_names(&dest.path().join("ov")), ["new.txt"]);
+    assert_eq!(ctx.read_file("new.txt"), "new");
+    assert!(!source.path().exists());
+}
+
+#[test]
+fn move_force_keeps_destination_when_source_is_missing() {
+    let ctx = TestContext::new();
+    let (source, dest) = setup_force_move(&ctx);
+    fs::remove_dir_all(source.path()).unwrap();
+
+    force_move(&ctx, dest.path())
+        .failure()
+        .stderr(predicate::str::contains("Overlay source not found"));
+
+    assert_eq!(dir_entry_names(dest.path()), ["ov"]);
+    assert_eq!(
+        fs::read_to_string(dest.path().join("ov/old.txt")).unwrap(),
+        "keep me"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn move_force_keeps_destination_when_copy_fails() {
+    let ctx = TestContext::new();
+    let (source, dest) = setup_force_move(&ctx);
+    // The copy refuses symlinks that leave the source directory.
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    std::os::unix::fs::symlink(outside.path(), source.path().join("escape")).unwrap();
+
+    force_move(&ctx, dest.path())
+        .failure()
+        .stderr(predicate::str::contains("Symlink escape detected"));
+
+    assert_eq!(dir_entry_names(dest.path()), ["ov"]);
+    assert_eq!(dir_entry_names(&dest.path().join("ov")), ["old.txt"]);
+    assert_eq!(ctx.read_file("new.txt"), "new");
+}
+
 #[test]
 fn move_with_rename() {
     let ctx = TestContext::new().with_overlay(&envrc_overlay());
@@ -8899,6 +8981,245 @@ profiles =
         .failure()
         .stderr(predicate::str::contains("plugin resolution failed"));
     assert_eq!(fs::read_to_string(&placed).unwrap(), "# v2");
+}
+
+// ──────────────────────────────────────────────
+// Edit remove — path safety
+// ──────────────────────────────────────────────
+
+/// Applies an overlay named `t` and moves `sub/f.txt` out of the way so its
+/// parent directory can be replaced.
+#[cfg(unix)]
+fn apply_and_replace_sub_with_symlink(ctx: &TestContext, outside: &std::path::Path) {
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", ctx.overlay_source()])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .args(["--name", "t"])
+        .assert()
+        .success();
+
+    let sub = ctx.repo_path().join("sub");
+    fs::remove_dir_all(&sub).unwrap();
+    std::os::unix::fs::symlink(outside, &sub).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn edit_remove_rejects_symlinked_parent_without_removing_anything() {
+    let ctx = TestContext::new().with_overlay(&[("safe.txt", "safe"), ("sub/f.txt", "x")]);
+    let outside = tempfile::TempDir::new().unwrap();
+    let victim = outside.path().join("f.txt");
+    fs::write(&victim, "keep me").unwrap();
+    apply_and_replace_sub_with_symlink(&ctx, outside.path());
+
+    let state_file = ctx.repo_path().join(".repoverlay/overlays/t.ccl");
+    let state_before = fs::read_to_string(&state_file).unwrap();
+
+    // The safe path comes first: validation must cover every path before any
+    // file is deleted.
+    cargo_bin_cmd!("repoverlay")
+        .args(["edit", "remove", "t", "safe.txt", "sub/f.txt"])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("must not contain symlinks"));
+
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
+    assert!(ctx.is_symlink("safe.txt"));
+    assert_eq!(fs::read_to_string(&state_file).unwrap(), state_before);
+}
+
+#[cfg(unix)]
+#[test]
+fn edit_remove_dry_run_rejects_symlinked_parent() {
+    let ctx = TestContext::new().with_overlay(&[("sub/f.txt", "x")]);
+    let outside = tempfile::TempDir::new().unwrap();
+    apply_and_replace_sub_with_symlink(&ctx, outside.path());
+
+    cargo_bin_cmd!("repoverlay")
+        .args(["edit", "remove", "t", "sub/f.txt", "--dry-run"])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("must not contain symlinks"));
+}
+
+#[test]
+fn edit_remove_rejects_state_target_outside_repository() {
+    let ctx = TestContext::new().with_overlay(&[("f.txt", "x")]);
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", ctx.overlay_source()])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .args(["--name", "t"])
+        .assert()
+        .success();
+
+    let outside = tempfile::Builder::new()
+        .tempdir_in(ctx.repo_path().parent().unwrap())
+        .unwrap();
+    let victim = outside.path().join("f.txt");
+    fs::write(&victim, "keep me").unwrap();
+    let escaping = format!(
+        "../{}/f.txt",
+        outside.path().file_name().unwrap().to_str().unwrap()
+    );
+
+    let state_file = ctx.repo_path().join(".repoverlay/overlays/t.ccl");
+    let state = fs::read_to_string(&state_file).unwrap();
+    let tampered = state.replace("target = f.txt", &format!("target = {escaping}"));
+    assert_ne!(state, tampered, "state target should have been rewritten");
+    fs::write(&state_file, &tampered).unwrap();
+
+    cargo_bin_cmd!("repoverlay")
+        .args(["edit", "remove", "t", &escaping])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("must stay within the repository"));
+
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
+    assert_eq!(fs::read_to_string(&state_file).unwrap(), tampered);
+}
+
+// ──────────────────────────────────────────────
+// Move — source and path safety
+// ──────────────────────────────────────────────
+
+/// Applies the overlay directory `source` to `ctx`'s repository as `t`.
+fn apply_source_as_t(ctx: &TestContext, source: &std::path::Path) {
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", source.to_str().unwrap()])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .args(["--name", "t"])
+        .assert()
+        .success();
+}
+
+/// Builds `repoverlay move t --to <to> --target <repo>`.
+fn move_t(ctx: &TestContext, to: &std::path::Path) -> assert_cmd::Command {
+    let mut cmd = cargo_bin_cmd!("repoverlay");
+    cmd.args(["move", "t", "--to", to.to_str().unwrap()])
+        .args(["--target", ctx.repo_path().to_str().unwrap()]);
+    cmd
+}
+
+#[test]
+fn move_force_to_current_location_keeps_source() {
+    let ctx = TestContext::new();
+    let base = tempfile::TempDir::new().unwrap();
+    let source = base.path().join("t");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("f.txt"), "keep me").unwrap();
+    apply_source_as_t(&ctx, &source);
+
+    // The second spelling reaches the same directory through `..`.
+    for to in [base.path().to_path_buf(), base.path().join("t/..")] {
+        move_t(&ctx, &to)
+            .arg("--force")
+            .assert()
+            .success()
+            .stderr(predicate::str::contains("nothing to do"));
+
+        assert_eq!(fs::read_to_string(source.join("f.txt")).unwrap(), "keep me");
+        assert_eq!(ctx.read_file("f.txt"), "keep me");
+    }
+}
+
+#[test]
+fn move_force_rejects_destination_containing_source() {
+    let ctx = TestContext::new();
+    let base = tempfile::TempDir::new().unwrap();
+    let source = base.path().join("t/inner");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("f.txt"), "keep me").unwrap();
+    apply_source_as_t(&ctx, &source);
+
+    move_t(&ctx, base.path())
+        .arg("--force")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("must not contain each other"));
+
+    assert_eq!(fs::read_to_string(source.join("f.txt")).unwrap(), "keep me");
+}
+
+#[test]
+fn move_rejects_destination_inside_source() {
+    let ctx = TestContext::new();
+    let base = tempfile::TempDir::new().unwrap();
+    let source = base.path().join("ov");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("f.txt"), "x").unwrap();
+    apply_source_as_t(&ctx, &source);
+
+    move_t(&ctx, &source.join("nested"))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("must not contain each other"));
+
+    assert!(!source.join("nested").exists());
+}
+
+#[test]
+fn move_allows_sibling_with_shared_name_prefix() {
+    let ctx = TestContext::new();
+    let base = tempfile::TempDir::new().unwrap();
+    let source = base.path().join("t-old");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("f.txt"), "x").unwrap();
+    apply_source_as_t(&ctx, &source);
+
+    move_t(&ctx, base.path()).assert().success();
+
+    assert!(!source.exists());
+    assert_eq!(
+        fs::read_to_string(base.path().join("t/f.txt")).unwrap(),
+        "x"
+    );
+    assert_eq!(ctx.read_file("f.txt"), "x");
+}
+
+#[test]
+fn move_rejects_name_with_path_traversal() {
+    let ctx = TestContext::new().with_overlay(&[("f.txt", "x")]);
+    apply_source_as_t(&ctx, ctx.overlay_path());
+    let base = tempfile::TempDir::new().unwrap();
+    fs::create_dir(base.path().join("lib")).unwrap();
+    fs::create_dir(base.path().join("docs")).unwrap();
+    let unrelated = base.path().join("docs/keep.txt");
+    fs::write(&unrelated, "keep me").unwrap();
+
+    move_t(&ctx, &base.path().join("lib"))
+        .args(["--name", "../docs", "--force"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Invalid destination name"));
+
+    assert_eq!(fs::read_to_string(&unrelated).unwrap(), "keep me");
+    assert!(ctx.overlay_path().join("f.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn move_rejects_symlinked_parent_without_changing_anything() {
+    let ctx = TestContext::new().with_overlay(&[("sub/f.txt", "x")]);
+    let outside = tempfile::TempDir::new().unwrap();
+    let external_link = outside.path().join("f.txt");
+    std::os::unix::fs::symlink("elsewhere", &external_link).unwrap();
+    apply_and_replace_sub_with_symlink(&ctx, outside.path());
+    let base = tempfile::TempDir::new().unwrap();
+
+    move_t(&ctx, base.path())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("must not contain symlinks"));
+
+    assert_eq!(
+        fs::read_link(&external_link).unwrap(),
+        PathBuf::from("elsewhere")
+    );
+    assert!(ctx.overlay_path().join("sub/f.txt").exists());
+    assert!(!base.path().join("t").exists());
 }
 
 #[cfg(unix)]

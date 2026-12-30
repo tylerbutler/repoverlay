@@ -1,11 +1,13 @@
 use anyhow::{Context, Result, bail};
 use colored::Colorize;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::config::load_config;
 use crate::library;
 use crate::overlay_repo::copy_dir_recursive;
+use crate::path_safety::validate_path_component;
+use crate::remove::validate_removal_target;
 use crate::sources::SourceManager;
 use crate::state::{
     EntryType, LinkType, OverlaySource, load_overlay_state, normalize_overlay_name,
@@ -33,39 +35,61 @@ pub(crate) fn handle_move_command(
 
     // Resolve current source path
     let current_source_path = resolve_source_path(&target, &state.source)?;
+    if !current_source_path.is_dir() {
+        bail!(
+            "Overlay source not found: {}",
+            current_source_path.display()
+        );
+    }
 
     // Determine destination name
     let dest_name = name_override.unwrap_or(overlay);
+    validate_path_component(dest_name)
+        .with_context(|| format!("Invalid destination name: '{dest_name}'"))?;
 
     // Parse and resolve destination
     let destination = parse_destination(to, &target, dest_name, target_repo)?;
 
     // Check for circular move (same location)
-    if let Destination::Library { ref path } = destination {
-        if let OverlaySource::Library { .. } = &state.source
-            && name_override.is_none()
-        {
-            eprintln!(
-                "{} Overlay '{}' is already in the library — nothing to do.",
-                "Warning:".yellow(),
-                overlay
-            );
-            return Ok(());
-        }
-        // Also check if the source path IS the destination
-        if current_source_path.exists()
-            && path.exists()
-            && paths_equivalent(&current_source_path, path)
-        {
-            eprintln!(
-                "{} Source and destination are the same — nothing to do.",
-                "Warning:".yellow(),
-            );
-            return Ok(());
-        }
+    if matches!(destination, Destination::Library { .. })
+        && matches!(state.source, OverlaySource::Library { .. })
+        && name_override.is_none()
+    {
+        eprintln!(
+            "{} Overlay '{}' is already in the library — nothing to do.",
+            "Warning:".yellow(),
+            overlay
+        );
+        return Ok(());
     }
 
     let dest_path = destination.path();
+
+    // `--force` deletes the destination and a finished move deletes the source,
+    // so overlapping paths would destroy the overlay's only copy.
+    let resolved_source = resolve_path(&current_source_path)?;
+    let resolved_dest = resolve_path(dest_path)?;
+    if resolved_source == resolved_dest {
+        eprintln!(
+            "{} Source and destination are the same — nothing to do.",
+            "Warning:".yellow(),
+        );
+        return Ok(());
+    }
+    if resolved_source.starts_with(&resolved_dest) || resolved_dest.starts_with(&resolved_source) {
+        bail!(
+            "Cannot move overlay: source and destination must not contain each other.\n\
+             Source:      {}\n\
+             Destination: {}",
+            resolved_source.display(),
+            resolved_dest.display()
+        );
+    }
+
+    // Relinking replaces files at these paths, so check them all up front.
+    for entry in state.file_entries() {
+        validate_removal_target(&target, &entry.target)?;
+    }
 
     if dry_run {
         println!("{} Dry run — would move overlay:", "Note:".yellow());
@@ -76,18 +100,14 @@ pub(crate) fn handle_move_command(
 
     // Check for conflicts at destination
     if dest_path.exists() {
-        if force {
-            fs::remove_dir_all(dest_path).with_context(|| {
-                format!(
-                    "Failed to remove existing destination: {}",
-                    dest_path.display()
-                )
-            })?;
-        } else {
+        if !force {
             bail!(
                 "Destination already exists: {}. Use --force to overwrite or --name to rename.",
                 dest_path.display()
             );
+        }
+        if !dest_path.is_dir() {
+            bail!("Destination is not a directory: {}", dest_path.display());
         }
     }
 
@@ -99,9 +119,7 @@ pub(crate) fn handle_move_command(
     );
 
     // Step 1: Copy to destination
-    fs::create_dir_all(dest_path)
-        .with_context(|| format!("Failed to create destination: {}", dest_path.display()))?;
-    copy_dir_recursive(&current_source_path, dest_path)
+    copy_into_place(&current_source_path, dest_path)
         .with_context(|| format!("Failed to copy overlay to: {}", dest_path.display()))?;
 
     // Step 2: Update state source reference
@@ -191,6 +209,59 @@ pub(crate) fn handle_move_command(
         );
     }
 
+    Ok(())
+}
+
+/// Copy `source` to `dest`, replacing any existing directory there only once the
+/// copy is complete.
+///
+/// The copy is staged beside `dest` so it can be renamed into place.
+fn copy_into_place(source: &Path, dest: &Path) -> Result<()> {
+    let parent = match dest.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(parent)
+        .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
+    let staging = tempfile::Builder::new()
+        .prefix(".repoverlay-move-")
+        .tempdir_in(parent)
+        .with_context(|| format!("Failed to create staging directory in {}", parent.display()))?;
+
+    let staged = staging.path().join("new");
+    fs::create_dir(&staged)?;
+    copy_dir_recursive(source, &staged)?;
+
+    let backup = staging.path().join("old");
+    let result = swap_into_place(&staged, dest, &backup);
+    if result.is_err() && backup.exists() {
+        // The old destination could not be put back, so do not delete it.
+        let kept = staging.keep();
+        return result.with_context(|| {
+            format!(
+                "The previous destination was kept at {}",
+                kept.join("old").display()
+            )
+        });
+    }
+    result
+}
+
+/// Rename `staged` to `dest`. An existing `dest` is moved to `backup` first and
+/// put back if the rename fails.
+fn swap_into_place(staged: &Path, dest: &Path, backup: &Path) -> Result<()> {
+    let had_dest = dest.exists();
+    if had_dest {
+        fs::rename(dest, backup)
+            .with_context(|| format!("Failed to move aside: {}", dest.display()))?;
+    }
+    if let Err(err) = fs::rename(staged, dest) {
+        if had_dest {
+            fs::rename(backup, dest)
+                .with_context(|| format!("Failed to restore: {}", dest.display()))?;
+        }
+        return Err(err).with_context(|| format!("Failed to replace: {}", dest.display()));
+    }
     Ok(())
 }
 
@@ -339,6 +410,10 @@ fn parse_target_repo(target_repo: &str) -> Result<(String, String)> {
             "--target-repo must be in 'org/repo' format (e.g. acme/my-app), got: '{target_repo}'"
         );
     }
+    for part in [org, repo] {
+        validate_path_component(part)
+            .with_context(|| format!("Invalid --target-repo: '{target_repo}'"))?;
+    }
     Ok((org.to_string(), repo.to_string()))
 }
 
@@ -362,10 +437,74 @@ fn resolve_source_path(target: &Path, source: &OverlaySource) -> Result<PathBuf>
     }
 }
 
-/// Check if two paths point to the same location.
-fn paths_equivalent(a: &Path, b: &Path) -> bool {
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
+/// Resolve symlinks and `..` in a path whose trailing components may not exist.
+fn resolve_path(path: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(path)
+        .with_context(|| format!("Failed to resolve path: {}", path.display()))?;
+
+    let mut resolved = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Prefix(_) | Component::RootDir => resolved.push(component),
+            Component::Normal(_) => {
+                resolved.push(component);
+                if let Ok(canonical) = resolved.canonicalize() {
+                    resolved = canonical;
+                }
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_target_repo_rejects_path_traversal() {
+        assert!(parse_target_repo("acme/my-app").is_ok());
+        for bad in ["../..", "acme/..", "acme/../other"] {
+            assert!(parse_target_repo(bad).is_err(), "should reject {bad}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_path_follows_symlinks_before_missing_components() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir(root.join("real")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+
+        assert_eq!(
+            resolve_path(&root.join("link/missing/../new")).unwrap(),
+            root.join("real/new")
+        );
+    }
+}
+
+#[cfg(test)]
+mod swap_tests {
+    use super::*;
+
+    #[test]
+    fn swap_restores_destination_when_replacement_fails() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dest = dir.path().join("dest");
+        let backup = dir.path().join("backup");
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("old.txt"), "keep me").unwrap();
+
+        // A staged directory that does not exist makes the second rename fail.
+        let result = swap_into_place(&dir.path().join("missing"), &dest, &backup);
+
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(dest.join("old.txt")).unwrap(), "keep me");
+        assert!(!backup.exists());
     }
 }

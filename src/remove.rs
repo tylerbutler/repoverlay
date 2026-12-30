@@ -437,7 +437,9 @@ fn remove_single_overlay_files(target: &Path, overlays_dir: &Path, name: &str) -
     Ok(())
 }
 
-fn validate_removal_target(repo_root: &Path, target_rel: &Path) -> Result<()> {
+/// Check that a managed path from overlay state is safe to delete: it must stay
+/// within the repository and have no symlinked ancestors.
+pub(crate) fn validate_removal_target(repo_root: &Path, target_rel: &Path) -> Result<()> {
     validate_repo_relative_path(target_rel).with_context(|| {
         format!(
             "Unsafe state target '{}': managed paths must stay within the repository",
