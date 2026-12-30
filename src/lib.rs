@@ -1084,6 +1084,17 @@ pub(crate) fn apply_multiple_overlays(
     // Phase 1: Check for conflicts between selected overlays
     check_overlay_conflicts(sources)?;
 
+    if conflict_strategy == ConflictStrategy::Interactive && !options.dry_run {
+        let mut names = std::collections::HashSet::new();
+        for resolved in sources {
+            let config = load_overlay_config(&resolved.path)?;
+            let name = determine_overlay_name(&config, &resolved.path, None)?;
+            if !names.insert(name.clone()) {
+                bail!("Cannot apply multiple overlays named '{name}' interactively.");
+            }
+        }
+    }
+
     if options.reapply
         || matches!(
             conflict_strategy,
@@ -1135,7 +1146,9 @@ pub(crate) fn apply_multiple_overlays(
                     .ok()
                     .is_none_or(|name| name != overlay_name)
             });
-            replacements.push(overlay_name);
+            if !replacements.contains(&overlay_name) {
+                replacements.push(overlay_name);
+            }
         }
 
         // Check files in this overlay against existing overlay targets.
@@ -2827,6 +2840,27 @@ mod tests {
 
         #[test]
         fn dry_run_preserves_existing_overlays() {
+            if std::env::var_os("REPOVERLAY_TEST_BATCH_DRY_RUN").is_none() {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "tests::apply_multiple_overlays_tests::dry_run_preserves_existing_overlays",
+                        "--nocapture",
+                    ])
+                    .env("REPOVERLAY_TEST_BATCH_DRY_RUN", "1")
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{output:?}");
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stdout)
+                        .matches("Would replace existing overlay")
+                        .count(),
+                    4
+                );
+                assert!(!String::from_utf8_lossy(&output.stderr).contains("Replace existing"));
+                return;
+            }
             for (strategy, reapply) in [
                 (ConflictStrategy::Force, false),
                 (ConflictStrategy::Interactive, false),
@@ -2856,6 +2890,10 @@ mod tests {
                     .join(OVERLAYS_DIR)
                     .join(format!("{name}.ccl"));
                 let state = fs::read(&state_path).unwrap();
+                let backup_path = state::external_state_dir_for_target(&target)
+                    .unwrap()
+                    .join(format!("{name}.ccl"));
+                let backup = fs::read(&backup_path).unwrap();
                 let exclude = fs::read(target.join(".git/info/exclude")).unwrap();
 
                 apply_multiple_overlays(
@@ -2871,6 +2909,7 @@ mod tests {
                 .unwrap();
 
                 assert_eq!(fs::read(&state_path).unwrap(), state);
+                assert_eq!(fs::read(&backup_path).unwrap(), backup);
                 assert_eq!(fs::read(target.join(".git/info/exclude")).unwrap(), exclude);
                 assert_eq!(
                     fs::read_to_string(target.join("a.txt")).unwrap(),
@@ -2878,6 +2917,38 @@ mod tests {
                 );
                 assert!(!target.join("b.txt").exists());
             }
+        }
+
+        #[test]
+        fn interactive_batch_rejects_duplicate_names_before_applying() {
+            let repo = create_test_repo();
+            let overlay_a = create_test_overlay(&[("a.txt", "a")]);
+            let overlay_b = create_test_overlay(&[("b.txt", "b")]);
+            let sources: Vec<_> = [&overlay_a, &overlay_b]
+                .iter()
+                .map(|overlay| {
+                    fs::write(
+                        overlay.path().join(CONFIG_FILE),
+                        "overlay =\n  name = same-name\n",
+                    )
+                    .unwrap();
+                    ResolvedSource {
+                        path: overlay.path().to_path_buf(),
+                        source_info: OverlaySource::local(overlay.path().to_path_buf()),
+                    }
+                })
+                .collect();
+            let result = apply_multiple_overlays(
+                &sources,
+                repo.path(),
+                &ApplyOptions {
+                    conflict_strategy: ConflictStrategy::Interactive,
+                    ..ApplyOptions::default()
+                },
+            );
+            assert!(result.is_err());
+            assert!(!repo.path().join("a.txt").exists());
+            assert!(!repo.path().join("b.txt").exists());
         }
 
         #[test]
@@ -4226,8 +4297,9 @@ mod tests {
             let output = child.wait_with_output().unwrap();
             assert!(
                 output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stdout)
+                "stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
             );
             assert!(String::from_utf8_lossy(&output.stderr).contains("Replace"));
         }
