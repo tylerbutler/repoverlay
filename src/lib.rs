@@ -4948,6 +4948,41 @@ mod tests {
         use std::collections::HashMap;
 
         #[test]
+        fn parent_and_child_paths_conflict_but_siblings_do_not() {
+            let temp = TempDir::new().unwrap();
+            fs::create_dir_all(temp.path().join(".claude")).unwrap();
+            fs::write(temp.path().join(".claude/settings.json"), "{}").unwrap();
+
+            for existing_path in [".claude", ".claude/settings.json/child"] {
+                let existing = HashMap::from([(existing_path.to_string(), "other".to_string())]);
+                assert!(
+                    check_files_against_existing(temp.path(), &OverlayConfig::default(), &existing)
+                        .is_err(),
+                    "expected conflict with {existing_path}"
+                );
+            }
+            let existing = HashMap::from([(".claude-other".to_string(), "other".to_string())]);
+            assert!(
+                check_files_against_existing(temp.path(), &OverlayConfig::default(), &existing)
+                    .is_ok()
+            );
+
+            let config = OverlayConfig {
+                directories: vec![".claude".to_string()],
+                ..Default::default()
+            };
+            let existing =
+                HashMap::from([(".claude/settings.json".to_string(), "other".to_string())]);
+            assert!(check_files_against_existing(temp.path(), &config, &existing).is_err());
+            let nested = OverlayConfig {
+                directories: vec![".claude/inner".to_string()],
+                ..Default::default()
+            };
+            let existing = HashMap::from([(".claude".to_string(), "other".to_string())]);
+            assert!(check_files_against_existing(temp.path(), &nested, &existing).is_err());
+        }
+
+        #[test]
         fn no_conflicts_succeeds() {
             let temp = TempDir::new().unwrap();
             fs::write(temp.path().join("new-file.txt"), "content").unwrap();
