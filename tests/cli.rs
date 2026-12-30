@@ -8931,3 +8931,71 @@ fn edit_remove_with_backslash_path_does_not_panic() {
             .is_err()
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn edit_remove_prefers_exact_path_when_both_separators_are_managed() {
+    for (remove, keep) in [("sub/f.txt", r"sub\f.txt"), (r"sub\f.txt", "sub/f.txt")] {
+        let ctx =
+            TestContext::new().with_overlay(&[("sub/f.txt", "slash"), (r"sub\f.txt", "backslash")]);
+        cargo_bin_cmd!("repoverlay")
+            .args(["apply", ctx.overlay_source()])
+            .args(["--target", ctx.repo_path().to_str().unwrap()])
+            .args(["--name", "t"])
+            .assert()
+            .success();
+        assert!(ctx.is_symlink(remove));
+        assert!(ctx.is_symlink(keep));
+
+        cargo_bin_cmd!("repoverlay")
+            .args(["edit", "remove", "t", remove])
+            .args(["--target", ctx.repo_path().to_str().unwrap()])
+            .assert()
+            .success();
+
+        assert!(ctx.repo_path().join(remove).symlink_metadata().is_err());
+        assert!(ctx.is_symlink(keep));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn edit_remove_deduplicates_files_and_saves_state() {
+    let cases: [&[&str]; 3] = [
+        &["sub/f.txt", "sub/f.txt"],
+        &["sub/f.txt", r"sub\f.txt"],
+        &[r"sub\f.txt", "sub/f.txt"],
+    ];
+    for files in cases {
+        let ctx = TestContext::new().with_overlay(&[("sub/f.txt", "x"), ("keep.txt", "keep")]);
+        cargo_bin_cmd!("repoverlay")
+            .args(["apply", ctx.overlay_source()])
+            .args(["--target", ctx.repo_path().to_str().unwrap()])
+            .args(["--name", "t"])
+            .assert()
+            .success();
+
+        cargo_bin_cmd!("repoverlay")
+            .args(["edit", "remove", "t"])
+            .args(files)
+            .args(["--target", ctx.repo_path().to_str().unwrap()])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Removed 1 file(s)"));
+
+        assert!(
+            ctx.repo_path()
+                .join("sub/f.txt")
+                .symlink_metadata()
+                .is_err()
+        );
+        assert!(ctx.is_symlink("keep.txt"));
+
+        cargo_bin_cmd!("repoverlay")
+            .args(["edit", "remove", "t", "sub/f.txt"])
+            .args(["--target", ctx.repo_path().to_str().unwrap()])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("is not managed by overlay"));
+    }
+}

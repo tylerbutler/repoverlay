@@ -290,16 +290,17 @@ pub(crate) fn remove_files_from_overlay(
         })
         .collect();
 
-    // Resolve each requested path to the state entry it matched, using the same
-    // separator normalization as the comparison, so the removal below works on
-    // the stored target instead of looking the path up a second time.
+    // Resolve each requested path to the state entry it matched, preferring an
+    // exact match over normalized separators. Remove each stored target only once.
     let mut matched: Vec<PathBuf> = Vec::with_capacity(files.len());
     for file in &files {
         let file_normalized = file.to_string_lossy().replace('\\', "/");
-        let entry = state
-            .file_entries()
-            .iter()
-            .find(|e| e.target.to_string_lossy().replace('\\', "/") == file_normalized);
+        let entries = state.file_entries();
+        let entry = entries.iter().find(|e| e.target == *file).or_else(|| {
+            entries
+                .iter()
+                .find(|e| e.target.to_string_lossy().replace('\\', "/") == file_normalized)
+        });
         let Some(entry) = entry else {
             let managed: Vec<String> = state
                 .file_entries()
@@ -314,7 +315,9 @@ pub(crate) fn remove_files_from_overlay(
                 managed.join(", ")
             );
         };
-        matched.push(entry.target.clone());
+        if !matched.contains(&entry.target) {
+            matched.push(entry.target.clone());
+        }
     }
     let files = matched;
 
