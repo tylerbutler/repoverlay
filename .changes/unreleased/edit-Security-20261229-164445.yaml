@@ -1,0 +1,4 @@
+component: edit
+kind: Security
+body: '`edit remove` no longer deletes files outside the repository when a managed path contains `..` or passes through a symlinked directory.'
+time: 2026-12-29T16:44:45.313466022-08:00
