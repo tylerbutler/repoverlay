@@ -35,6 +35,12 @@ pub(crate) fn handle_move_command(
 
     // Resolve current source path
     let current_source_path = resolve_source_path(&target, &state.source)?;
+    if !current_source_path.is_dir() {
+        bail!(
+            "Overlay source not found: {}",
+            current_source_path.display()
+        );
+    }
 
     // Determine destination name
     let dest_name = name_override.unwrap_or(overlay);
@@ -94,18 +100,14 @@ pub(crate) fn handle_move_command(
 
     // Check for conflicts at destination
     if dest_path.exists() {
-        if force {
-            fs::remove_dir_all(dest_path).with_context(|| {
-                format!(
-                    "Failed to remove existing destination: {}",
-                    dest_path.display()
-                )
-            })?;
-        } else {
+        if !force {
             bail!(
                 "Destination already exists: {}. Use --force to overwrite or --name to rename.",
                 dest_path.display()
             );
+        }
+        if !dest_path.is_dir() {
+            bail!("Destination is not a directory: {}", dest_path.display());
         }
     }
 
@@ -117,9 +119,7 @@ pub(crate) fn handle_move_command(
     );
 
     // Step 1: Copy to destination
-    fs::create_dir_all(dest_path)
-        .with_context(|| format!("Failed to create destination: {}", dest_path.display()))?;
-    copy_dir_recursive(&current_source_path, dest_path)
+    copy_into_place(&current_source_path, dest_path)
         .with_context(|| format!("Failed to copy overlay to: {}", dest_path.display()))?;
 
     // Step 2: Update state source reference
@@ -209,6 +209,59 @@ pub(crate) fn handle_move_command(
         );
     }
 
+    Ok(())
+}
+
+/// Copy `source` to `dest`, replacing any existing directory there only once the
+/// copy is complete.
+///
+/// The copy is staged beside `dest` so it can be renamed into place.
+fn copy_into_place(source: &Path, dest: &Path) -> Result<()> {
+    let parent = match dest.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(parent)
+        .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
+    let staging = tempfile::Builder::new()
+        .prefix(".repoverlay-move-")
+        .tempdir_in(parent)
+        .with_context(|| format!("Failed to create staging directory in {}", parent.display()))?;
+
+    let staged = staging.path().join("new");
+    fs::create_dir(&staged)?;
+    copy_dir_recursive(source, &staged)?;
+
+    let backup = staging.path().join("old");
+    let result = swap_into_place(&staged, dest, &backup);
+    if result.is_err() && backup.exists() {
+        // The old destination could not be put back, so do not delete it.
+        let kept = staging.keep();
+        return result.with_context(|| {
+            format!(
+                "The previous destination was kept at {}",
+                kept.join("old").display()
+            )
+        });
+    }
+    result
+}
+
+/// Rename `staged` to `dest`. An existing `dest` is moved to `backup` first and
+/// put back if the rename fails.
+fn swap_into_place(staged: &Path, dest: &Path, backup: &Path) -> Result<()> {
+    let had_dest = dest.exists();
+    if had_dest {
+        fs::rename(dest, backup)
+            .with_context(|| format!("Failed to move aside: {}", dest.display()))?;
+    }
+    if let Err(err) = fs::rename(staged, dest) {
+        if had_dest {
+            fs::rename(backup, dest)
+                .with_context(|| format!("Failed to restore: {}", dest.display()))?;
+        }
+        return Err(err).with_context(|| format!("Failed to replace: {}", dest.display()));
+    }
     Ok(())
 }
 
@@ -432,5 +485,26 @@ mod tests {
             resolve_path(&root.join("link/missing/../new")).unwrap(),
             root.join("real/new")
         );
+    }
+}
+
+#[cfg(test)]
+mod swap_tests {
+    use super::*;
+
+    #[test]
+    fn swap_restores_destination_when_replacement_fails() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dest = dir.path().join("dest");
+        let backup = dir.path().join("backup");
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("old.txt"), "keep me").unwrap();
+
+        // A staged directory that does not exist makes the second rename fail.
+        let result = swap_into_place(&dir.path().join("missing"), &dest, &backup);
+
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(dest.join("old.txt")).unwrap(), "keep me");
+        assert!(!backup.exists());
     }
 }

@@ -8154,6 +8154,88 @@ fn move_force_overwrites() {
     );
 }
 
+/// Applies an overlay as `ov` and creates an existing `ov` destination holding
+/// `old.txt`. Returns the source and the destination's parent directory.
+fn setup_force_move(ctx: &TestContext) -> (tempfile::TempDir, tempfile::TempDir) {
+    let source = create_overlay_dir(&[("new.txt", "new")]);
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", source.path().to_str().unwrap()])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .args(["--name", "ov"])
+        .assert()
+        .success();
+
+    let dest = tempfile::TempDir::new().unwrap();
+    fs::create_dir(dest.path().join("ov")).unwrap();
+    fs::write(dest.path().join("ov/old.txt"), "keep me").unwrap();
+    (source, dest)
+}
+
+fn force_move(ctx: &TestContext, dest: &std::path::Path) -> assert_cmd::assert::Assert {
+    cargo_bin_cmd!("repoverlay")
+        .args(["move", "ov", "--force"])
+        .args(["--to", dest.to_str().unwrap()])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .assert()
+}
+
+fn dir_entry_names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn move_force_replaces_destination_without_leftovers() {
+    let ctx = TestContext::new();
+    let (source, dest) = setup_force_move(&ctx);
+
+    force_move(&ctx, dest.path()).success();
+
+    assert_eq!(dir_entry_names(dest.path()), ["ov"]);
+    assert_eq!(dir_entry_names(&dest.path().join("ov")), ["new.txt"]);
+    assert_eq!(ctx.read_file("new.txt"), "new");
+    assert!(!source.path().exists());
+}
+
+#[test]
+fn move_force_keeps_destination_when_source_is_missing() {
+    let ctx = TestContext::new();
+    let (source, dest) = setup_force_move(&ctx);
+    fs::remove_dir_all(source.path()).unwrap();
+
+    force_move(&ctx, dest.path())
+        .failure()
+        .stderr(predicate::str::contains("Overlay source not found"));
+
+    assert_eq!(dir_entry_names(dest.path()), ["ov"]);
+    assert_eq!(
+        fs::read_to_string(dest.path().join("ov/old.txt")).unwrap(),
+        "keep me"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn move_force_keeps_destination_when_copy_fails() {
+    let ctx = TestContext::new();
+    let (source, dest) = setup_force_move(&ctx);
+    // The copy refuses symlinks that leave the source directory.
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    std::os::unix::fs::symlink(outside.path(), source.path().join("escape")).unwrap();
+
+    force_move(&ctx, dest.path())
+        .failure()
+        .stderr(predicate::str::contains("Symlink escape detected"));
+
+    assert_eq!(dir_entry_names(dest.path()), ["ov"]);
+    assert_eq!(dir_entry_names(&dest.path().join("ov")), ["old.txt"]);
+    assert_eq!(ctx.read_file("new.txt"), "new");
+}
+
 #[test]
 fn move_with_rename() {
     let ctx = TestContext::new().with_overlay(&envrc_overlay());
