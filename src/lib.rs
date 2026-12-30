@@ -772,8 +772,9 @@ pub(crate) fn apply_resolved_overlay(
         let target_dir = target.join(&dir_path);
 
         // Check for conflicts with existing overlays
-        let dir_rel_str = dir_path.to_string_lossy().to_string();
-        if let Some(conflicting_overlay) = existing_targets.get(&dir_rel_str) {
+        if let Some((_, conflicting_overlay)) =
+            find_overlapping_target(&dir_path, &existing_targets)
+        {
             match resolve_cross_overlay_conflict(
                 &dir_path,
                 &target_dir,
@@ -876,8 +877,14 @@ pub(crate) fn apply_resolved_overlay(
         let target_file = target.join(&target_rel);
 
         // Check for conflicts with existing overlays
-        if let Some(conflicting_overlay) = existing_targets.get(target_rel_str.as_str()) {
-            if merge && is_json_file(&target_rel) && target_file.exists() {
+        if let Some((conflicting_path, conflicting_overlay)) =
+            find_overlapping_target(&target_rel, &existing_targets)
+        {
+            if Path::new(conflicting_path) == target_rel
+                && merge
+                && is_json_file(&target_rel)
+                && target_file.exists()
+            {
                 eprintln!(
                     "  {} Merging '{}' (managed by overlay '{}')",
                     "Merge:".cyan(),
@@ -1529,6 +1536,24 @@ fn validate_managed_target_path(repo_root: &Path, target_rel: &Path) -> Result<(
     })
 }
 
+fn find_overlapping_target<'a>(
+    target: &Path,
+    existing_targets: &'a std::collections::HashMap<String, String>,
+) -> Option<(&'a str, &'a str)> {
+    existing_targets
+        .iter()
+        .find(|(existing, _)| {
+            let existing = Path::new(existing);
+            existing != target && (existing.starts_with(target) || target.starts_with(existing))
+        })
+        .or_else(|| {
+            existing_targets
+                .iter()
+                .find(|(existing, _)| Path::new(existing) == target)
+        })
+        .map(|(path, owner)| (path.as_str(), owner.as_str()))
+}
+
 /// Check overlay files for conflicts with existing (already-applied) overlay targets.
 fn check_files_against_existing(
     source: &Path,
@@ -1537,7 +1562,9 @@ fn check_files_against_existing(
 ) -> Result<()> {
     // Check configured directories
     for dir_name in &config.directories {
-        if let Some(conflicting) = existing_targets.get(dir_name.as_str()) {
+        if let Some((_, conflicting)) =
+            find_overlapping_target(Path::new(dir_name), existing_targets)
+        {
             bail!(
                 "Conflict: directory '{dir_name}' is already managed by overlay '{conflicting}'.\n\
                  Remove that overlay first."
@@ -1547,7 +1574,9 @@ fn check_files_against_existing(
 
     // Check individual files
     for (_rel_path, target_rel) in collect_overlay_files(source, config) {
-        if let Some(conflicting) = existing_targets.get(&target_rel) {
+        if let Some((_, conflicting)) =
+            find_overlapping_target(Path::new(&target_rel), existing_targets)
+        {
             bail!(
                 "Conflict: file '{target_rel}' is already managed by overlay '{conflicting}'.\n\
                  Remove that overlay first."
