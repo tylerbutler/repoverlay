@@ -342,7 +342,7 @@ pub(crate) fn copy_files_to_overlay(
                 if let Some(parent) = dest_path.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::copy(entry.path(), &dest_path)?;
+                copy_if_different(entry.path(), &dest_path)?;
                 copied_files.push(rel_path.to_path_buf());
             }
         } else {
@@ -350,12 +350,19 @@ pub(crate) fn copy_files_to_overlay(
             if let Some(parent) = dest_path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::copy(&src_path, &dest_path)?;
+            copy_if_different(&src_path, &dest_path)?;
             copied_files.push(path.clone());
         }
     }
 
     Ok(copied_files)
+}
+
+fn copy_if_different(source: &Path, destination: &Path) -> std::io::Result<()> {
+    if !destination.exists() || !same_file::is_same_file(source, destination)? {
+        fs::copy(source, destination)?;
+    }
+    Ok(())
 }
 
 /// Generate overlay config file content.
@@ -451,6 +458,22 @@ mod tests {
         }
 
         #[test]
+        fn overwrites_different_file() {
+            let source = TempDir::new().unwrap();
+            let output = TempDir::new().unwrap();
+            fs::write(source.path().join("file.txt"), "new").unwrap();
+            fs::write(output.path().join("file.txt"), "old").unwrap();
+
+            copy_files_to_overlay(source.path(), output.path(), &[PathBuf::from("file.txt")])
+                .unwrap();
+
+            assert_eq!(
+                fs::read_to_string(output.path().join("file.txt")).unwrap(),
+                "new"
+            );
+        }
+
+        #[test]
         fn copies_directory_recursively() {
             let source = TempDir::new().unwrap();
             let output = TempDir::new().unwrap();
@@ -489,8 +512,14 @@ mod tests {
 
             assert_eq!(copied.len(), 2);
             for path in ["file.txt", "dir/nested.txt"] {
-                assert_eq!(fs::read_to_string(source.path().join(path)).unwrap(), "content");
-                assert_eq!(fs::read_to_string(output.path().join(path)).unwrap(), "content");
+                assert_eq!(
+                    fs::read_to_string(source.path().join(path)).unwrap(),
+                    "content"
+                );
+                assert_eq!(
+                    fs::read_to_string(output.path().join(path)).unwrap(),
+                    "content"
+                );
             }
         }
 
