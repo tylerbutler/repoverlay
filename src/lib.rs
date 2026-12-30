@@ -657,8 +657,7 @@ fn restore_mergeable(target: &Path, source: &Path, rel: &Path, merge: bool) -> b
         && !target.is_symlink()
         && [target, source].iter().all(|path| {
             fs::read(path)
-                .ok()
-                .is_some_and(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).is_ok())
+                .is_ok_and(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).is_ok())
         })
 }
 
@@ -960,7 +959,11 @@ pub(crate) fn apply_resolved_overlay(
                     continue;
                 }
                 ConflictOutcome::Proceed => {
-                    validate_managed_target_path(target, &dir_path)?;
+                    if options.restore_state.is_some() {
+                        remove::validate_removal_target(target, &dir_path)?;
+                    } else {
+                        validate_managed_target_path(target, &dir_path)?;
+                    }
                     eprintln!(
                         "  {} Overwriting existing directory: {}",
                         "Force:".yellow(),
@@ -971,13 +974,15 @@ pub(crate) fn apply_resolved_overlay(
                         fs::remove_file(&target_dir)?;
                         #[cfg(windows)]
                         fs::remove_dir(&target_dir)?;
-                    } else {
+                    } else if target_dir.is_dir() {
                         fs::remove_dir_all(&target_dir).with_context(|| {
                             format!(
                                 "Failed to remove existing directory: {}",
                                 target_dir.display()
                             )
                         })?;
+                    } else {
+                        fs::remove_file(&target_dir)?;
                     }
                 }
             }
@@ -1112,7 +1117,12 @@ pub(crate) fn apply_resolved_overlay(
                     continue;
                 }
                 ConflictOutcome::Proceed => {
-                    validate_managed_target_path(target, &target_rel).with_context(|| {
+                    let validation = if options.restore_state.is_some() {
+                        remove::validate_removal_target(target, &target_rel)
+                    } else {
+                        validate_managed_target_path(target, &target_rel)
+                    };
+                    validation.with_context(|| {
                         format!(
                             "Unsafe target path for mapping '{}' -> '{}': target paths must stay within the repository and must not contain symlinks",
                             rel_str,
@@ -1124,9 +1134,16 @@ pub(crate) fn apply_resolved_overlay(
                         "Force:".yellow(),
                         target_rel.display()
                     );
-                    fs::remove_file(&target_file).with_context(|| {
-                        format!("Failed to remove existing file: {}", target_file.display())
-                    })?;
+                    if options.restore_state.is_some()
+                        && target_file.is_dir()
+                        && !target_file.is_symlink()
+                    {
+                        fs::remove_dir_all(&target_file)?;
+                    } else {
+                        fs::remove_file(&target_file).with_context(|| {
+                            format!("Failed to remove existing file: {}", target_file.display())
+                        })?;
+                    }
                 }
             }
         }

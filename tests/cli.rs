@@ -4561,6 +4561,46 @@ fn restore_repairs_broken_and_existing_overlay_symlinks() {
     assert_eq!(ctx.read_file("b"), "overlay b");
 }
 
+#[cfg(unix)]
+#[test]
+fn restore_force_replaces_conflicting_symlink_without_touching_its_target() {
+    use std::os::unix::fs::symlink;
+    let ctx = TestContext::new().with_overlay(&[("a", "overlay")]);
+    let outside = create_overlay_dir(&[("precious", "user data")]);
+    cargo_bin_cmd!("repoverlay")
+        .args([
+            "apply",
+            ctx.overlay_source(),
+            "--target",
+            ctx.repo_path().to_str().unwrap(),
+            "--name",
+            "test-overlay",
+        ])
+        .assert()
+        .success();
+    fs::remove_dir_all(ctx.repo_path().join(".repoverlay")).unwrap();
+    fs::remove_file(ctx.repo_path().join("a")).unwrap();
+    symlink(outside.path().join("precious"), ctx.repo_path().join("a")).unwrap();
+    cargo_bin_cmd!("repoverlay")
+        .args(["restore", "--target", ctx.repo_path().to_str().unwrap()])
+        .assert()
+        .failure();
+    cargo_bin_cmd!("repoverlay")
+        .args([
+            "restore",
+            "--force",
+            "--target",
+            ctx.repo_path().to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    assert_eq!(ctx.read_file("a"), "overlay");
+    assert_eq!(
+        fs::read_to_string(outside.path().join("precious")).unwrap(),
+        "user data"
+    );
+}
+
 #[test]
 fn restore_recreates_deleted_symlinks() {
     let ctx = TestContext::new().with_overlay(&envrc_overlay());
