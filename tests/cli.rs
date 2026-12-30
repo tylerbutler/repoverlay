@@ -5736,6 +5736,92 @@ fn edit_no_name_auto_selects_single_overlay() {
 // ──────────────────────────────────────────────
 
 #[test]
+fn edit_paths_accept_absolute_paths_inside_target() {
+    let ctx = TestContext::new().with_overlay(&envrc_overlay());
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", ctx.overlay_source(), "--name", "test-overlay"])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .assert()
+        .success();
+
+    ctx.create_repo_file("notes.txt", "my notes");
+    let absolute = ctx.repo_path().join("notes.txt");
+    cargo_bin_cmd!("repoverlay")
+        .args(["edit", "add", "test-overlay"])
+        .arg(&absolute)
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .assert()
+        .success();
+
+    assert_eq!(ctx.read_file("notes.txt"), "my notes");
+    assert_eq!(
+        fs::read_to_string(ctx.overlay_path().join("notes.txt")).unwrap(),
+        "my notes"
+    );
+    assert!(ctx.git_exclude_content().lines().any(|line| line == "notes.txt"));
+
+    cargo_bin_cmd!("repoverlay")
+        .args(["edit", "remove", "test-overlay"])
+        .arg(&absolute)
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .assert()
+        .success();
+    assert!(!ctx.file_exists("notes.txt"));
+}
+
+#[test]
+fn edit_paths_reject_unsafe_arguments_before_mutation() {
+    let ctx = TestContext::new().with_overlay(&envrc_overlay());
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", ctx.overlay_source(), "--name", "test-overlay"])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .assert()
+        .success();
+
+    ctx.create_repo_file("safe.txt", "safe");
+    let outside = tempfile::TempDir::new().unwrap();
+    let outside_file = outside.path().join("outside.txt");
+    fs::write(&outside_file, "outside").unwrap();
+    let state_path = ctx.repo_path().join(".repoverlay/overlays/test-overlay.ccl");
+    let state_before = fs::read(&state_path).unwrap();
+    let exclude_before = ctx.git_exclude_content();
+
+    for invalid in [
+        "../outside.txt",
+        "./safe.txt",
+        outside_file.to_str().unwrap(),
+    ] {
+        for dry_run in [false, true] {
+            let mut command = cargo_bin_cmd!("repoverlay");
+            command
+                .args(["edit", "add", "test-overlay", "safe.txt", invalid])
+                .args(["--target", ctx.repo_path().to_str().unwrap()]);
+            if dry_run {
+                command.arg("--dry-run");
+            }
+            command.assert().failure();
+            assert_eq!(ctx.read_file("safe.txt"), "safe");
+            assert!(!ctx.is_symlink("safe.txt"));
+            assert_eq!(fs::read_to_string(&outside_file).unwrap(), "outside");
+            assert_eq!(fs::read(&state_path).unwrap(), state_before);
+            assert_eq!(ctx.git_exclude_content(), exclude_before);
+            assert!(!ctx.overlay_path().join("safe.txt").exists());
+        }
+    }
+
+    for invalid in ["../outside.txt", "./.envrc", outside_file.to_str().unwrap()] {
+        cargo_bin_cmd!("repoverlay")
+            .args(["edit", "remove", "test-overlay", ".envrc", invalid])
+            .args(["--target", ctx.repo_path().to_str().unwrap()])
+            .assert()
+            .failure();
+        assert!(ctx.file_exists(".envrc"));
+        assert_eq!(fs::read(&state_path).unwrap(), state_before);
+        assert_eq!(ctx.git_exclude_content(), exclude_before);
+    }
+}
+
+#[test]
 fn edit_add_adds_file_to_overlay() {
     let ctx = TestContext::new().with_overlay(&envrc_overlay());
 
