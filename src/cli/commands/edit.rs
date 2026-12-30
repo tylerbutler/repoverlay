@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use colored::Colorize;
 use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 use super::create::{auto_commit_overlay, extract_overlay_name};
@@ -28,6 +28,36 @@ enum RollbackEntry {
         target: PathBuf,
         overlay: PathBuf,
     },
+}
+
+fn normalize_edit_paths(
+    target: &Path,
+    original_target: &Path,
+    files: &[PathBuf],
+) -> Result<Vec<PathBuf>> {
+    let mut seen = HashSet::new();
+    files
+        .iter()
+        .map(|file| {
+            let relative = if file.is_absolute() {
+                file.strip_prefix(target)
+                    .or_else(|_| file.strip_prefix(original_target))
+                    .with_context(|| {
+                        format!("Path '{}' must stay within the repository", file.display())
+                    })?
+            } else {
+                file.as_path()
+            };
+            crate::path_safety::validate_repo_relative_path(relative).with_context(|| {
+                format!("Path '{}' must stay within the repository", file.display())
+            })?;
+            let relative: PathBuf = relative.components().collect();
+            if !seen.insert(relative.clone()) {
+                bail!("Path specified more than once: {}", file.display());
+            }
+            Ok(relative)
+        })
+        .collect()
 }
 
 /// Edit an existing applied overlay by re-selecting files interactively.
@@ -252,8 +282,16 @@ pub(crate) fn remove_files_from_overlay(
     files: &[PathBuf],
     dry_run: bool,
 ) -> Result<()> {
+    let original_target = std::path::absolute(target)?;
     let target = canonicalize_path(target, "Target directory")?;
     crate::validate_git_repo(&target)?;
+
+    // Keep accepting directory arguments with trailing slashes.
+    let files: Vec<PathBuf> = files
+        .iter()
+        .map(|f| PathBuf::from(f.to_string_lossy().trim_end_matches('/')))
+        .collect();
+    let files = normalize_edit_paths(&target, &original_target, &files)?;
 
     // Extract overlay name from the argument (handles both short and full forms)
     let overlay_name = extract_overlay_name(name_arg)?;
@@ -279,16 +317,6 @@ pub(crate) fn remove_files_from_overlay(
     }
 
     let mut state = load_overlay_state(&target, &normalized_name)?;
-
-    // Normalize trailing slashes and validate all files are managed by this overlay
-    let files: Vec<PathBuf> = files
-        .iter()
-        .map(|f| {
-            let s = f.to_string_lossy();
-            let trimmed = s.trim_end_matches('/');
-            PathBuf::from(trimmed)
-        })
-        .collect();
 
     for file in &files {
         let file_normalized = file.to_string_lossy().replace('\\', "/");
@@ -450,6 +478,7 @@ pub(crate) fn add_files_to_overlay(
     dry_run: bool,
 ) -> Result<()> {
     // Validate target is a git repo
+    let original_target = std::path::absolute(target)?;
     let target = canonicalize_path(target, "Target directory")?;
     crate::validate_git_repo(&target)?;
 
@@ -459,6 +488,12 @@ pub(crate) fn add_files_to_overlay(
             "No files specified.\n\n\
              Usage: repoverlay edit add <overlay-name> <file> [file...]"
         );
+    }
+
+    let normalized_files = normalize_edit_paths(&target, &original_target, files)?;
+    let files = normalized_files.as_slice();
+    for file in files {
+        crate::remove::validate_removal_target(&target, file)?;
     }
 
     // Extract overlay name from the argument (handles both short and full forms)

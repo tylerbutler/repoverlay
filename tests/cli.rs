@@ -5758,7 +5758,11 @@ fn edit_paths_accept_absolute_paths_inside_target() {
         fs::read_to_string(ctx.overlay_path().join("notes.txt")).unwrap(),
         "my notes"
     );
-    assert!(ctx.git_exclude_content().lines().any(|line| line == "notes.txt"));
+    assert!(
+        ctx.git_exclude_content()
+            .lines()
+            .any(|line| line == "notes.txt")
+    );
 
     cargo_bin_cmd!("repoverlay")
         .args(["edit", "remove", "test-overlay"])
@@ -5779,17 +5783,27 @@ fn edit_paths_reject_unsafe_arguments_before_mutation() {
         .success();
 
     ctx.create_repo_file("safe.txt", "safe");
-    let outside = tempfile::TempDir::new().unwrap();
+    let outside = tempfile::Builder::new()
+        .tempdir_in(ctx.repo_path().parent().unwrap())
+        .unwrap();
     let outside_file = outside.path().join("outside.txt");
     fs::write(&outside_file, "outside").unwrap();
-    let state_path = ctx.repo_path().join(".repoverlay/overlays/test-overlay.ccl");
+    let traversal = format!(
+        "../{}/outside.txt",
+        outside.path().file_name().unwrap().to_str().unwrap()
+    );
+    let absolute_traversal = ctx.repo_path().join(&traversal);
+    let state_path = ctx
+        .repo_path()
+        .join(".repoverlay/overlays/test-overlay.ccl");
     let state_before = fs::read(&state_path).unwrap();
     let exclude_before = ctx.git_exclude_content();
 
     for invalid in [
-        "../outside.txt",
+        traversal.as_str(),
         "./safe.txt",
         outside_file.to_str().unwrap(),
+        absolute_traversal.to_str().unwrap(),
     ] {
         for dry_run in [false, true] {
             let mut command = cargo_bin_cmd!("repoverlay");
@@ -5809,7 +5823,12 @@ fn edit_paths_reject_unsafe_arguments_before_mutation() {
         }
     }
 
-    for invalid in ["../outside.txt", "./.envrc", outside_file.to_str().unwrap()] {
+    for invalid in [
+        traversal.as_str(),
+        "./.envrc",
+        outside_file.to_str().unwrap(),
+        absolute_traversal.to_str().unwrap(),
+    ] {
         cargo_bin_cmd!("repoverlay")
             .args(["edit", "remove", "test-overlay", ".envrc", invalid])
             .args(["--target", ctx.repo_path().to_str().unwrap()])
@@ -5818,6 +5837,47 @@ fn edit_paths_reject_unsafe_arguments_before_mutation() {
         assert!(ctx.file_exists(".envrc"));
         assert_eq!(fs::read(&state_path).unwrap(), state_before);
         assert_eq!(ctx.git_exclude_content(), exclude_before);
+    }
+
+    cargo_bin_cmd!("repoverlay")
+        .args(["edit", "add", "test-overlay", "safe.txt"])
+        .arg(ctx.repo_path().join("safe.txt"))
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .assert()
+        .failure();
+    assert_eq!(ctx.read_file("safe.txt"), "safe");
+    assert!(!ctx.overlay_path().join("safe.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn edit_add_rejects_symlinked_parent_before_mutation() {
+    let ctx = TestContext::new().with_overlay(&envrc_overlay());
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", ctx.overlay_source(), "--name", "test-overlay"])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .assert()
+        .success();
+
+    ctx.create_repo_file("safe.txt", "safe");
+    let outside = tempfile::TempDir::new().unwrap();
+    fs::write(outside.path().join("file.txt"), "outside").unwrap();
+    std::os::unix::fs::symlink(outside.path(), ctx.repo_path().join("link")).unwrap();
+    for dry_run in [false, true] {
+        let mut command = cargo_bin_cmd!("repoverlay");
+        command
+            .args(["edit", "add", "test-overlay", "safe.txt", "link/file.txt"])
+            .args(["--target", ctx.repo_path().to_str().unwrap()]);
+        if dry_run {
+            command.arg("--dry-run");
+        }
+        command.assert().failure();
+        assert_eq!(ctx.read_file("safe.txt"), "safe");
+        assert_eq!(
+            fs::read_to_string(outside.path().join("file.txt")).unwrap(),
+            "outside"
+        );
+        assert!(!ctx.overlay_path().join("safe.txt").exists());
     }
 }
 
