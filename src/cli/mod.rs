@@ -160,6 +160,8 @@ enum Commands {
     },
 
     /// Restore overlays and missing profile files from recovery snapshots
+    ///
+    /// Existing files cause a conflict by default. Use --force to overwrite them.
     Restore {
         /// Target repository directory (defaults to current directory)
         #[arg(short, long)]
@@ -173,7 +175,7 @@ enum Commands {
         #[arg(long, visible_alias = "overwrite", conflicts_with_all = ["skip_conflicts", "interactive"])]
         force: bool,
 
-        /// Skip conflicting files silently during restore
+        /// Skip conflicting files during restore
         #[arg(long, conflicts_with_all = ["force", "interactive"])]
         skip_conflicts: bool,
 
@@ -859,6 +861,7 @@ pub(crate) fn run() -> Result<()> {
                     source_filter: from_source,
                     dry_run,
                     reapply: false,
+                    restore_state: None,
                 },
             )?;
         }

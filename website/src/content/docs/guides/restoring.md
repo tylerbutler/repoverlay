@@ -14,6 +14,10 @@ repoverlay restore
 
 This command applies all previously applied overlays again. It uses the information in `~/.local/share/repoverlay/applied/`.
 
+By default, restore fails if an overlay would overwrite an existing file. It leaves that overlay's files unchanged and continues restoring the other overlays. Missing files and overlay symlinks are repaired without a conflict.
+
+Use `--force` to overwrite conflicting files, `--skip-conflicts` to leave them in place, or `--interactive` to choose for each conflict.
+
 ## Preview before restoring
 
 ```bash

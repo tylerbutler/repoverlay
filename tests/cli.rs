@@ -4375,15 +4375,27 @@ fn status_quiet_exits_0_when_overlays_applied() {
 // Restore Command Tests
 // ============================================================================
 
+#[cfg(unix)]
 #[test]
 fn restore_conflict_preserves_overlay_and_continues() {
     for keep_state in [false, true] {
         let ctx = TestContext::new().with_overlay(&[("a", "overlay a"), ("b", "overlay b")]);
         let other = create_overlay_dir(&[("other", "other overlay")]);
-        for (source, name) in [(ctx.overlay_source(), "conflicted"), (other.path().to_str().unwrap(), "other")] {
+        for (source, name) in [
+            (ctx.overlay_source(), "conflicted"),
+            (other.path().to_str().unwrap(), "other"),
+        ] {
             cargo_bin_cmd!("repoverlay")
-                .args(["apply", source, "--target", ctx.repo_path().to_str().unwrap(), "--name", name])
-                .assert().success();
+                .args([
+                    "apply",
+                    source,
+                    "--target",
+                    ctx.repo_path().to_str().unwrap(),
+                    "--name",
+                    name,
+                ])
+                .assert()
+                .success();
         }
         fs::remove_file(ctx.repo_path().join("b")).unwrap();
         ctx.create_repo_file("b", "precious");
@@ -4392,15 +4404,21 @@ fn restore_conflict_preserves_overlay_and_continues() {
             fs::remove_dir_all(ctx.repo_path().join(".repoverlay")).unwrap();
         }
         let original_a = fs::read_link(ctx.repo_path().join("a")).unwrap();
+        let exclude = ctx.git_exclude_content();
 
         cargo_bin_cmd!("repoverlay")
             .args(["restore", "--target", ctx.repo_path().to_str().unwrap()])
-            .assert().failure()
+            .assert()
+            .failure()
             .stdout(predicate::str::contains("conflicted"))
             .stdout(predicate::str::contains("other"))
             .stderr(predicate::str::contains("Conflict"));
         assert_eq!(ctx.read_file("b"), "precious");
-        assert_eq!(fs::read_link(ctx.repo_path().join("a")).unwrap(), original_a);
+        assert_eq!(
+            fs::read_link(ctx.repo_path().join("a")).unwrap(),
+            original_a
+        );
+        assert_eq!(ctx.git_exclude_content(), exclude);
         assert_eq!(ctx.read_file("other"), "other overlay");
     }
 }
@@ -4415,17 +4433,101 @@ fn restore_conflict_strategies() {
     ] {
         let ctx = TestContext::new().with_overlay(&[("a", "overlay a"), ("b", "overlay b")]);
         cargo_bin_cmd!("repoverlay")
-            .args(["apply", ctx.overlay_source(), "--target", ctx.repo_path().to_str().unwrap(), "--name", "test-overlay"])
-            .assert().success();
+            .args([
+                "apply",
+                ctx.overlay_source(),
+                "--target",
+                ctx.repo_path().to_str().unwrap(),
+                "--name",
+                "test-overlay",
+            ])
+            .assert()
+            .success();
         fs::remove_file(ctx.repo_path().join("b")).unwrap();
         ctx.create_repo_file("b", "precious");
         cargo_bin_cmd!("repoverlay")
-            .args(["restore", "--target", ctx.repo_path().to_str().unwrap(), flag])
+            .args([
+                "restore",
+                "--target",
+                ctx.repo_path().to_str().unwrap(),
+                flag,
+            ])
             .write_stdin(input)
-            .assert().success();
-        assert_eq!(ctx.read_file("b"), expected, "strategy {flag}, input {input:?}");
+            .assert()
+            .success();
+        assert_eq!(
+            ctx.read_file("b"),
+            expected,
+            "strategy {flag}, input {input:?}"
+        );
         assert_eq!(ctx.read_file("a"), "overlay a");
     }
+}
+
+#[test]
+fn restore_skip_all_conflicts_keeps_backup() {
+    let ctx = TestContext::new().with_overlay(&[("a", "overlay")]);
+    cargo_bin_cmd!("repoverlay")
+        .args([
+            "apply",
+            ctx.overlay_source(),
+            "--target",
+            ctx.repo_path().to_str().unwrap(),
+            "--name",
+            "test-overlay",
+        ])
+        .assert()
+        .success();
+    fs::remove_dir_all(ctx.repo_path().join(".repoverlay")).unwrap();
+    fs::remove_file(ctx.repo_path().join("a")).unwrap();
+    ctx.create_repo_file("a", "precious");
+    cargo_bin_cmd!("repoverlay")
+        .args([
+            "restore",
+            "--skip-conflicts",
+            "--target",
+            ctx.repo_path().to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    assert_eq!(ctx.read_file("a"), "precious");
+    fs::remove_file(ctx.repo_path().join("a")).unwrap();
+    cargo_bin_cmd!("repoverlay")
+        .args(["restore", "--target", ctx.repo_path().to_str().unwrap()])
+        .assert()
+        .success();
+    assert_eq!(ctx.read_file("a"), "overlay");
+}
+
+#[test]
+fn restore_invalid_json_merge_conflict_preserves_existing_files() {
+    let ctx = TestContext::new().with_overlay(&[("a", "overlay"), ("b.json", "{}")]);
+    cargo_bin_cmd!("repoverlay")
+        .args([
+            "apply",
+            ctx.overlay_source(),
+            "--target",
+            ctx.repo_path().to_str().unwrap(),
+            "--name",
+            "test-overlay",
+        ])
+        .assert()
+        .success();
+    fs::remove_dir_all(ctx.repo_path().join(".repoverlay")).unwrap();
+    fs::remove_file(ctx.repo_path().join("b.json")).unwrap();
+    ctx.create_repo_file("b.json", "not json");
+    cargo_bin_cmd!("repoverlay")
+        .args([
+            "restore",
+            "--merge",
+            "--target",
+            ctx.repo_path().to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Conflict"));
+    assert_eq!(ctx.read_file("a"), "overlay");
+    assert_eq!(ctx.read_file("b.json"), "not json");
 }
 
 #[cfg(unix)]
@@ -4434,14 +4536,27 @@ fn restore_repairs_broken_and_existing_overlay_symlinks() {
     use std::os::unix::fs::symlink;
     let ctx = TestContext::new().with_overlay(&[("a", "overlay a"), ("b", "overlay b")]);
     cargo_bin_cmd!("repoverlay")
-        .args(["apply", ctx.overlay_source(), "--target", ctx.repo_path().to_str().unwrap(), "--name", "test-overlay"])
-        .assert().success();
+        .args([
+            "apply",
+            ctx.overlay_source(),
+            "--target",
+            ctx.repo_path().to_str().unwrap(),
+            "--name",
+            "test-overlay",
+        ])
+        .assert()
+        .success();
     fs::remove_dir_all(ctx.repo_path().join(".repoverlay")).unwrap();
     fs::remove_file(ctx.repo_path().join("b")).unwrap();
-    symlink(ctx.repo_path().join("missing"), ctx.repo_path().join("b")).unwrap();
+    symlink(
+        ctx.overlay_path().join("missing"),
+        ctx.repo_path().join("b"),
+    )
+    .unwrap();
     cargo_bin_cmd!("repoverlay")
         .args(["restore", "--target", ctx.repo_path().to_str().unwrap()])
-        .assert().success();
+        .assert()
+        .success();
     assert_eq!(ctx.read_file("a"), "overlay a");
     assert_eq!(ctx.read_file("b"), "overlay b");
 }

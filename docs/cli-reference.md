@@ -204,6 +204,8 @@ Show the status of applied overlays and profiles
 
 Restore overlays and missing profile files from recovery snapshots
 
+Existing files cause a conflict by default. Use --force to overwrite them.
+
 **Usage:** `repoverlay restore [OPTIONS]`
 
 ### Options
@@ -211,7 +213,7 @@ Restore overlays and missing profile files from recovery snapshots
 * `-t`, `--target <TARGET>` — Target repository directory (defaults to current directory)
 * `--dry-run` — Show what would be restored without applying
 * `--force` [alias: `overwrite`] — Overwrite existing files during restore
-* `--skip-conflicts` — Skip conflicting files silently during restore
+* `--skip-conflicts` — Skip conflicting files during restore
 * `-i`, `--interactive` — Prompt interactively for each conflict during restore
 * `--merge` — Deep merge conflicting JSON files instead of failing
 

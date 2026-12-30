@@ -119,8 +119,6 @@ pub(crate) fn restore_overlays(
     for state in external_states {
         let (source_str, ref_override) = state.source.reapply_reference();
         let ref_override = ref_override.map(str::to_string);
-        // Re-apply the overlay. Always use Force since restore's purpose is to
-        // re-create missing/broken symlinks from external backup state.
         let result = apply_overlay(
             &source_str,
             &target,
@@ -129,7 +127,8 @@ pub(crate) fn restore_overlays(
                 ref_override,
                 update_cache: true,
                 reapply: true,
-                conflict_strategy: ConflictStrategy::Force,
+                restore_state: Some(state.clone()),
+                conflict_strategy,
                 merge,
                 ..ApplyOptions::default()
             },
