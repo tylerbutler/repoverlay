@@ -772,8 +772,9 @@ pub(crate) fn apply_resolved_overlay(
         let target_dir = target.join(&dir_path);
 
         // Check for conflicts with existing overlays
-        let dir_rel_str = dir_path.to_string_lossy().to_string();
-        if let Some(conflicting_overlay) = existing_targets.get(&dir_rel_str) {
+        if let Some((_, conflicting_overlay)) =
+            find_overlapping_target(&dir_path, &existing_targets)
+        {
             match resolve_cross_overlay_conflict(
                 &dir_path,
                 &target_dir,
@@ -876,8 +877,14 @@ pub(crate) fn apply_resolved_overlay(
         let target_file = target.join(&target_rel);
 
         // Check for conflicts with existing overlays
-        if let Some(conflicting_overlay) = existing_targets.get(target_rel_str.as_str()) {
-            if merge && is_json_file(&target_rel) && target_file.exists() {
+        if let Some((conflicting_path, conflicting_overlay)) =
+            find_overlapping_target(&target_rel, &existing_targets)
+        {
+            if Path::new(conflicting_path) == target_rel
+                && merge
+                && is_json_file(&target_rel)
+                && target_file.exists()
+            {
                 eprintln!(
                     "  {} Merging '{}' (managed by overlay '{}')",
                     "Merge:".cyan(),
@@ -1529,6 +1536,22 @@ fn validate_managed_target_path(repo_root: &Path, target_rel: &Path) -> Result<(
     })
 }
 
+fn find_overlapping_target<'a>(
+    target: &Path,
+    existing_targets: &'a std::collections::HashMap<String, String>,
+) -> Option<(&'a str, &'a str)> {
+    let mut exact = None;
+    for (path, owner) in existing_targets {
+        let existing = Path::new(path);
+        if existing == target {
+            exact = Some((path.as_str(), owner.as_str()));
+        } else if existing.starts_with(target) || target.starts_with(existing) {
+            return Some((path.as_str(), owner.as_str()));
+        }
+    }
+    exact
+}
+
 /// Check overlay files for conflicts with existing (already-applied) overlay targets.
 fn check_files_against_existing(
     source: &Path,
@@ -1537,7 +1560,9 @@ fn check_files_against_existing(
 ) -> Result<()> {
     // Check configured directories
     for dir_name in &config.directories {
-        if let Some(conflicting) = existing_targets.get(dir_name.as_str()) {
+        if let Some((_, conflicting)) =
+            find_overlapping_target(Path::new(dir_name), existing_targets)
+        {
             bail!(
                 "Conflict: directory '{dir_name}' is already managed by overlay '{conflicting}'.\n\
                  Remove that overlay first."
@@ -1547,7 +1572,9 @@ fn check_files_against_existing(
 
     // Check individual files
     for (_rel_path, target_rel) in collect_overlay_files(source, config) {
-        if let Some(conflicting) = existing_targets.get(&target_rel) {
+        if let Some((_, conflicting)) =
+            find_overlapping_target(Path::new(&target_rel), existing_targets)
+        {
             bail!(
                 "Conflict: file '{target_rel}' is already managed by overlay '{conflicting}'.\n\
                  Remove that overlay first."
@@ -4946,6 +4973,56 @@ mod tests {
     mod check_files_against_existing_tests {
         use super::*;
         use std::collections::HashMap;
+
+        #[test]
+        fn parent_conflict_takes_precedence_over_exact_match() {
+            let existing = HashMap::from([
+                (".claude".to_string(), "directory-owner".to_string()),
+                (
+                    ".claude/settings.json".to_string(),
+                    "file-owner".to_string(),
+                ),
+            ]);
+            assert_eq!(
+                find_overlapping_target(Path::new(".claude/settings.json"), &existing),
+                Some((".claude", "directory-owner"))
+            );
+        }
+
+        #[test]
+        fn parent_and_child_paths_conflict_but_siblings_do_not() {
+            let temp = TempDir::new().unwrap();
+            fs::create_dir_all(temp.path().join(".claude")).unwrap();
+            fs::write(temp.path().join(".claude/settings.json"), "{}").unwrap();
+
+            for existing_path in [".claude", ".claude/settings.json/child"] {
+                let existing = HashMap::from([(existing_path.to_string(), "other".to_string())]);
+                assert!(
+                    check_files_against_existing(temp.path(), &OverlayConfig::default(), &existing)
+                        .is_err(),
+                    "expected conflict with {existing_path}"
+                );
+            }
+            let existing = HashMap::from([(".claude-other".to_string(), "other".to_string())]);
+            assert!(
+                check_files_against_existing(temp.path(), &OverlayConfig::default(), &existing)
+                    .is_ok()
+            );
+
+            let config = OverlayConfig {
+                directories: vec![".claude".to_string()],
+                ..Default::default()
+            };
+            let existing =
+                HashMap::from([(".claude/settings.json".to_string(), "other".to_string())]);
+            assert!(check_files_against_existing(temp.path(), &config, &existing).is_err());
+            let nested = OverlayConfig {
+                directories: vec![".claude/inner".to_string()],
+                ..Default::default()
+            };
+            let existing = HashMap::from([(".claude".to_string(), "other".to_string())]);
+            assert!(check_files_against_existing(temp.path(), &nested, &existing).is_err());
+        }
 
         #[test]
         fn no_conflicts_succeeds() {

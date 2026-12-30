@@ -5549,6 +5549,85 @@ fn repoverlay_merge_env_var_enables_merge() {
 }
 
 #[test]
+fn cross_overlay_directory_overlap_preserves_managed_and_user_files() {
+    for strategy in ["--force", "--skip-conflicts"] {
+        for copy in [false, true] {
+            let ctx = TestContext::new();
+            let first = create_overlay_dir(&[(".claude/settings.json", "settings")]);
+            let second = create_overlay_dir(&[
+                (".claude/agent.md", "agent"),
+                ("other.txt", "other"),
+                ("repoverlay.ccl", "directories =\n  = .claude\n"),
+            ]);
+
+            let mut apply_first = cargo_bin_cmd!("repoverlay");
+            apply_first
+                .args(["apply", first.path().to_str().unwrap(), "--name", "first"])
+                .args(["--target", ctx.repo_path().to_str().unwrap()]);
+            if copy {
+                apply_first.arg("--copy");
+            }
+            apply_first.assert().success();
+            ctx.create_repo_file(".claude/user-notes.md", "notes");
+
+            let mut apply_second = cargo_bin_cmd!("repoverlay");
+            apply_second
+                .args(["apply", second.path().to_str().unwrap(), "--name", "second"])
+                .args(["--target", ctx.repo_path().to_str().unwrap(), strategy]);
+            if copy {
+                apply_second.arg("--copy");
+            }
+            if strategy == "--force" {
+                apply_second
+                    .assert()
+                    .failure()
+                    .stderr(predicate::str::contains("first"));
+            } else {
+                apply_second.assert().success();
+                assert_eq!(ctx.read_file("other.txt"), "other");
+                assert!(!ctx.file_exists(".claude/agent.md"));
+            }
+            assert_eq!(ctx.read_file(".claude/settings.json"), "settings");
+            assert_eq!(ctx.read_file(".claude/user-notes.md"), "notes");
+            cargo_bin_cmd!("repoverlay")
+                .args(["remove", "first", "--target"])
+                .arg(ctx.repo_path())
+                .assert()
+                .success();
+        }
+    }
+}
+
+#[test]
+fn cross_overlay_file_inside_managed_directory_is_not_merged_or_forced() {
+    let ctx = TestContext::new();
+    let first = create_overlay_dir(&[
+        (".claude/settings.json", r#"{"first": true}"#),
+        ("repoverlay.ccl", "directories =\n  = .claude\n"),
+    ]);
+    let second = create_overlay_dir(&[(".claude/settings.json", r#"{"second": true}"#)]);
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", first.path().to_str().unwrap(), "--name", "first"])
+        .args(["--target", ctx.repo_path().to_str().unwrap(), "--copy"])
+        .assert()
+        .success();
+
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", second.path().to_str().unwrap(), "--name", "second"])
+        .args([
+            "--target",
+            ctx.repo_path().to_str().unwrap(),
+            "--copy",
+            "--force",
+            "--merge",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("first"));
+    assert_eq!(ctx.read_file(".claude/settings.json"), r#"{"first": true}"#);
+}
+
+#[test]
 fn cross_overlay_json_conflict_without_merge_flag_fails() {
     let ctx = TestContext::new();
     let overlay1 = common::create_overlay_dir(&[(
