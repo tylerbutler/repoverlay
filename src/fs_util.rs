@@ -52,11 +52,16 @@ pub(crate) fn create_symlink(
 /// - Writing to the temporary file fails
 /// - Persisting (renaming) the file fails
 pub(crate) fn atomic_write(path: &Path, content: &str) -> Result<()> {
+    atomic_write_bytes(path, content.as_bytes())
+}
+
+/// Write bytes to a file atomically using write-then-rename.
+pub(crate) fn atomic_write_bytes(path: &Path, content: &[u8]) -> Result<()> {
     let dir = path
         .parent()
         .context("Target file has no parent directory")?;
     let mut tmp = NamedTempFile::new_in(dir)?;
-    tmp.write_all(content.as_bytes())?;
+    tmp.write_all(content)?;
     tmp.persist(path)
         .context("Failed to atomically persist file")?;
     Ok(())

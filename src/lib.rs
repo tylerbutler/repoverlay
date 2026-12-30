@@ -14,6 +14,7 @@ mod git_exclude;
 mod github;
 mod harness_process;
 mod json_merge;
+mod json_merge_state;
 mod library;
 mod overlay_name;
 mod overlay_repo;
@@ -83,7 +84,8 @@ use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 use cache::CacheManager;
-use json_merge::{JsonMergeError, is_json_file, merge_json_files};
+use json_merge::{JsonMergeError, is_json_file, merge_json_files_with_pre_write};
+use json_merge_state::MergeState;
 pub(crate) use overlay_name::OverlayName;
 use overlay_repo::copy_dir_recursive;
 use path_safety::check_no_symlink_ancestors;
@@ -389,6 +391,7 @@ struct OverlayApplyGuard {
     target: PathBuf,
     overlay_name: String,
     created: Vec<PathBuf>,
+    merge_before: Vec<(PathBuf, Vec<u8>)>,
     committed: bool,
 }
 
@@ -398,12 +401,17 @@ impl OverlayApplyGuard {
             target: target.to_path_buf(),
             overlay_name: overlay_name.to_string(),
             created: Vec::new(),
+            merge_before: Vec::new(),
             committed: false,
         }
     }
 
     fn track(&mut self, path: PathBuf) {
         self.created.push(path);
+    }
+
+    fn track_merge(&mut self, path: PathBuf, before: Vec<u8>) {
+        self.merge_before.push((path, before));
     }
 
     const fn commit(&mut self) {
@@ -426,8 +434,190 @@ impl Drop for OverlayApplyGuard {
             }
             prune_empty_parents(&self.target, path);
         }
+        for (path, before) in self.merge_before.iter().rev() {
+            let Ok(relative) = path.strip_prefix(&self.target) else {
+                continue;
+            };
+            if check_no_symlink_ancestors(&self.target, relative).is_ok()
+                && let Ok(content) = std::str::from_utf8(before)
+            {
+                let _ = crate::state::atomic_write(path, content);
+            }
+        }
         // Best-effort: drop any exclude section written before the failure.
         let _ = update_git_exclude(&self.target, &self.overlay_name, &[], false);
+    }
+}
+
+enum FileSnapshot {
+    Missing,
+    File(Vec<u8>),
+    Other,
+}
+
+struct ReapplyRollbackGuard {
+    target: PathBuf,
+    merged_files: Vec<(PathBuf, FileSnapshot)>,
+    exclude_path: PathBuf,
+    exclude: FileSnapshot,
+    local_states: Vec<(PathBuf, FileSnapshot)>,
+    external_states: Vec<(PathBuf, FileSnapshot)>,
+    committed: bool,
+}
+
+impl ReapplyRollbackGuard {
+    fn new(target: &Path, previous: &OverlayState) -> Result<Self> {
+        let merged_entries: Vec<_> = previous
+            .file_entries()
+            .iter()
+            .filter(|entry| entry.link_type == LinkType::Merged)
+            .collect();
+        let merged_targets: std::collections::HashSet<_> = merged_entries
+            .iter()
+            .map(|entry| entry.target.clone())
+            .collect();
+        let merged_files = previous
+            .file_entries()
+            .iter()
+            .filter(|entry| entry.link_type == LinkType::Merged)
+            .map(|entry| {
+                check_no_symlink_ancestors(target, &entry.target)?;
+                let path = target.join(&entry.target);
+                Ok((entry.target.clone(), snapshot_file(&path)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let local_dir = target.join(STATE_DIR).join(OVERLAYS_DIR);
+        let external_dir = state::external_state_dir_for_target(target)?;
+        let own_name = normalize_overlay_name(&previous.name)?;
+        check_no_symlink_ancestors(target, Path::new(".repoverlay/overlays"))?;
+        let exclude_path = crate::git::resolve_git_exclude_path(target)?;
+        let mut state_names = relevant_merge_state_names(&local_dir, &merged_targets, &own_name)?;
+        state_names.extend(relevant_merge_state_names(
+            &external_dir,
+            &merged_targets,
+            &own_name,
+        )?);
+        Ok(Self {
+            target: target.to_path_buf(),
+            merged_files,
+            exclude: snapshot_file(&exclude_path)?,
+            exclude_path,
+            local_states: snapshot_state_files(target, &local_dir, &state_names)?,
+            external_states: snapshot_state_files(target, &external_dir, &state_names)?,
+            committed: false,
+        })
+    }
+
+    const fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for ReapplyRollbackGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for (relative, snapshot) in &self.merged_files {
+            if check_no_symlink_ancestors(&self.target, relative).is_ok() {
+                restore_file_snapshot(&self.target.join(relative), snapshot);
+            }
+        }
+        restore_file_snapshot(&self.exclude_path, &self.exclude);
+        restore_state_files(&self.target, &self.local_states);
+        restore_external_state_files(&self.external_states);
+    }
+}
+
+fn snapshot_file(path: &Path) -> Result<FileSnapshot> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => Ok(FileSnapshot::File(fs::read(path)?)),
+        Ok(_) => Ok(FileSnapshot::Other),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(FileSnapshot::Missing),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn relevant_merge_state_names(
+    dir: &Path,
+    merge_targets: &std::collections::HashSet<PathBuf>,
+    own_name: &str,
+) -> Result<std::collections::HashSet<String>> {
+    let mut names = std::collections::HashSet::from([own_name.to_owned()]);
+    if dir.is_dir() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry
+                .path()
+                .extension()
+                .is_none_or(|extension| extension != "ccl")
+                || !entry.file_type()?.is_file()
+            {
+                continue;
+            }
+            let content = fs::read_to_string(entry.path())?;
+            let Ok(state) = sickle::from_str::<OverlayState>(&content) else {
+                continue;
+            };
+            if state.file_entries().iter().any(|file| {
+                file.link_type == LinkType::Merged
+                    && merge_targets.contains(&file.target)
+                    && state.merge_json(&file.target).is_some()
+            }) {
+                names.insert(normalize_overlay_name(&state.name)?);
+            }
+        }
+    }
+    Ok(names)
+}
+
+fn snapshot_state_files(
+    target: &Path,
+    dir: &Path,
+    names: &std::collections::HashSet<String>,
+) -> Result<Vec<(PathBuf, FileSnapshot)>> {
+    names
+        .iter()
+        .map(|name| {
+            let path = dir.join(format!("{name}.ccl"));
+            if let Ok(relative) = path.strip_prefix(target) {
+                check_no_symlink_ancestors(target, relative)?;
+            }
+            Ok((path.clone(), snapshot_file(&path)?))
+        })
+        .collect()
+}
+
+fn restore_file_snapshot(path: &Path, snapshot: &FileSnapshot) {
+    match snapshot {
+        FileSnapshot::File(contents) => {
+            let _ = crate::fs_util::atomic_write_bytes(path, contents);
+        }
+        FileSnapshot::Missing => {
+            if fs::symlink_metadata(path).is_ok_and(|metadata| {
+                metadata.file_type().is_file() || metadata.file_type().is_symlink()
+            }) {
+                let _ = fs::remove_file(path);
+            }
+        }
+        FileSnapshot::Other => {}
+    }
+}
+
+fn restore_state_files(target: &Path, snapshots: &[(PathBuf, FileSnapshot)]) {
+    for (path, snapshot) in snapshots {
+        if path
+            .strip_prefix(target)
+            .is_ok_and(|relative| check_no_symlink_ancestors(target, relative).is_ok())
+        {
+            restore_file_snapshot(path, snapshot);
+        }
+    }
+}
+
+fn restore_external_state_files(snapshots: &[(PathBuf, FileSnapshot)]) {
+    for (path, snapshot) in snapshots {
+        restore_file_snapshot(path, snapshot);
     }
 }
 
@@ -667,6 +857,51 @@ pub(crate) fn apply_resolved_overlay(
     // Check if this specific overlay already exists
     let overlays_dir = target.join(STATE_DIR).join(OVERLAYS_DIR);
     let overlay_state_path = overlays_dir.join(format!("{normalized_name}.ccl"));
+    let previous_state = if options.reapply {
+        if overlay_state_path.exists() {
+            Some(load_overlay_state(target, &normalized_name)?)
+        } else {
+            crate::state::load_external_states(target)?
+                .into_iter()
+                .find(|state| {
+                    normalize_overlay_name(&state.name).is_ok_and(|name| name == normalized_name)
+                })
+        }
+    } else {
+        None
+    };
+    let mut reapply_guard = if options.reapply
+        && previous_state.as_ref().is_some_and(|previous| {
+            previous
+                .file_entries()
+                .iter()
+                .any(|entry| entry.link_type == LinkType::Merged)
+        }) {
+        previous_state
+            .as_ref()
+            .map(|previous| ReapplyRollbackGuard::new(target, previous))
+            .transpose()?
+    } else {
+        None
+    };
+    let mut previous_merge_targets = Vec::new();
+    if let Some(previous) = &previous_state {
+        for entry in previous.file_entries() {
+            if entry.link_type == LinkType::Merged {
+                previous_merge_targets.push(entry.target.clone());
+            }
+        }
+    }
+    if options.reapply
+        && !overlay_state_path.exists()
+        && let Some(previous) = &previous_state
+    {
+        for entry in previous.file_entries() {
+            if entry.link_type == LinkType::Merged && previous.merge_json(&entry.target).is_some() {
+                let _ = remove::undo_merged_file(target, previous, &entry.target)?;
+            }
+        }
+    }
     if overlay_state_path.exists() {
         if options.reapply {
             remove::remove_overlay_for_reapply(target, &normalized_name)?;
@@ -875,13 +1110,15 @@ pub(crate) fn apply_resolved_overlay(
 
         let source_file = source_file.clone();
         let target_file = target.join(&target_rel);
+        let remembered_merge_target = previous_merge_targets.contains(&target_rel);
+        let merge_target = merge || remembered_merge_target;
 
         // Check for conflicts with existing overlays
         if let Some((conflicting_path, conflicting_overlay)) =
             find_overlapping_target(&target_rel, &existing_targets)
         {
             if Path::new(conflicting_path) == target_rel
-                && merge
+                && merge_target
                 && is_json_file(&target_rel)
                 && target_file.exists()
             {
@@ -891,14 +1128,27 @@ pub(crate) fn apply_resolved_overlay(
                     target_rel.display(),
                     conflicting_overlay
                 );
-                if let Some((entry, exclude_path)) =
-                    try_merge_json(target, &target_file, &source_file, &target_rel, rel_path)?
-                {
+                if let Some((entry, exclude_path, merge_data)) = try_merge_json(
+                    target,
+                    &target_file,
+                    &source_file,
+                    &target_rel,
+                    rel_path,
+                    &mut apply_guard,
+                )? {
                     state.add_file(entry);
+                    state.set_merge_json(target_rel.clone(), merge_data);
                     exclude_entries.push(exclude_path);
                     continue;
                 }
                 // Merge failed; fall through to existing conflict handling
+                if remembered_merge_target {
+                    bail!(
+                        "Could not reapply previously merged JSON '{}' from overlay '{}'",
+                        target_rel.display(),
+                        overlay_name
+                    );
+                }
             }
             match resolve_cross_overlay_conflict(
                 &target_rel,
@@ -916,20 +1166,33 @@ pub(crate) fn apply_resolved_overlay(
 
         // Check for conflicts with existing files in repo
         if target_file.exists() || target_file.is_symlink() {
-            if merge && is_json_file(&target_rel) {
+            if merge_target && is_json_file(&target_rel) {
                 eprintln!(
                     "  {} Merging '{}' with existing repo file",
                     "Merge:".cyan(),
                     target_rel.display()
                 );
-                if let Some((entry, exclude_path)) =
-                    try_merge_json(target, &target_file, &source_file, &target_rel, rel_path)?
-                {
+                if let Some((entry, exclude_path, merge_data)) = try_merge_json(
+                    target,
+                    &target_file,
+                    &source_file,
+                    &target_rel,
+                    rel_path,
+                    &mut apply_guard,
+                )? {
                     state.add_file(entry);
+                    state.set_merge_json(target_rel.clone(), merge_data);
                     exclude_entries.push(exclude_path);
                     continue;
                 }
                 // Merge failed; fall through to existing conflict handling
+                if remembered_merge_target {
+                    bail!(
+                        "Could not reapply previously merged JSON '{}' from overlay '{}'",
+                        target_rel.display(),
+                        overlay_name
+                    );
+                }
             }
             match resolve_existing_path_conflict(
                 &target_rel,
@@ -1025,6 +1288,9 @@ pub(crate) fn apply_resolved_overlay(
     // State is persisted; the overlay is now removable via the normal path, so
     // the partial-apply rollback guard must not delete the applied files.
     apply_guard.commit();
+    if let Some(guard) = &mut reapply_guard {
+        guard.commit();
+    }
 
     // Save external backup for restore capability
     if let Err(e) = save_external_state(target, &normalized_name, &state) {
@@ -1597,7 +1863,8 @@ fn try_merge_json(
     source_file: &Path,
     target_rel: &Path,
     rel_path: &Path,
-) -> Result<Option<(FileEntry, String)>> {
+    apply_guard: &mut OverlayApplyGuard,
+) -> Result<Option<(FileEntry, String, String)>> {
     check_no_symlink_ancestors(repo_root, target_rel).with_context(|| {
         format!(
             "Unsafe JSON merge target '{}': target paths must stay within the repository and must not contain symlinks",
@@ -1605,9 +1872,26 @@ fn try_merge_json(
         )
     })?;
 
-    match merge_json_files(target_file, source_file, target_file) {
+    let mut merge_data = None;
+    match merge_json_files_with_pre_write(
+        target_file,
+        source_file,
+        target_file,
+        |before_bytes, before, overlay| {
+            check_no_symlink_ancestors(repo_root, target_rel).with_context(|| {
+                format!(
+                    "Unsafe JSON merge target '{}': target paths must stay within the repository and must not contain symlinks",
+                    target_rel.display()
+                )
+            })?;
+            merge_data = Some(MergeState::capture(before, overlay)?.serialize()?);
+            apply_guard.track_merge(target_file.to_path_buf(), before_bytes.to_vec());
+            Ok(())
+        },
+    ) {
         Ok(result) => {
             log_merge_result(target_rel, &result);
+            let merge_data = merge_data.expect("pre-write hook records merge ownership");
             let entry = FileEntry {
                 source: rel_path.to_path_buf(),
                 target: target_rel.to_path_buf(),
@@ -1615,7 +1899,7 @@ fn try_merge_json(
                 entry_type: EntryType::File,
             };
             let exclude_path = target_rel.to_string_lossy().replace('\\', "/");
-            Ok(Some((entry, exclude_path)))
+            Ok(Some((entry, exclude_path, merge_data)))
         }
         Err(e @ JsonMergeError::Parse { .. }) => {
             eprintln!(
@@ -5537,6 +5821,141 @@ mod tests {
                 !ctx.state_dir_exists(),
                 "no overlay state should be left behind"
             );
+        }
+
+        #[test]
+        fn reapplying_older_merge_preserves_newer_overlay_baseline() {
+            let ctx = TestContext::new();
+            let first = create_overlay_dir(&[("settings.json", r#"{"key":1}"#)]);
+            let second = create_overlay_dir(&[("settings.json", r#"{"key":2}"#)]);
+            ctx.create_repo_file("settings.json", r#"{"key":0}"#);
+
+            for (source, name) in [(first.path(), "first"), (second.path(), "second")] {
+                apply_overlay(
+                    source.to_str().unwrap(),
+                    ctx.repo_path(),
+                    &ApplyOptions {
+                        force_copy: true,
+                        name_override: Some(name.to_owned()),
+                        merge: true,
+                        ..ApplyOptions::default()
+                    },
+                )
+                .unwrap();
+            }
+
+            apply_overlay(
+                first.path().to_str().unwrap(),
+                ctx.repo_path(),
+                &ApplyOptions {
+                    force_copy: true,
+                    name_override: Some("first".to_owned()),
+                    reapply: true,
+                    ..ApplyOptions::default()
+                },
+            )
+            .unwrap();
+
+            remove_overlay(ctx.repo_path(), Some("first".to_owned()), false, false).unwrap();
+            let content: serde_json::Value = serde_json::from_str(
+                &fs::read_to_string(ctx.repo_path().join("settings.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(content["key"], 2);
+
+            remove_overlay(ctx.repo_path(), Some("second".to_owned()), false, false).unwrap();
+            let content: serde_json::Value = serde_json::from_str(
+                &fs::read_to_string(ctx.repo_path().join("settings.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(content["key"], 0);
+        }
+
+        #[test]
+        fn failed_reapply_restores_merge_bytes_and_transferred_state() {
+            let ctx = TestContext::new();
+            let first = create_overlay_dir(&[("settings.json", r#"{"key":1}"#)]);
+            let second = create_overlay_dir(&[("settings.json", r#"{"key":2}"#)]);
+            ctx.create_repo_file("settings.json", r#"{"key":0}"#);
+
+            for (source, name) in [(first.path(), "first"), (second.path(), "second")] {
+                apply_overlay(
+                    source.to_str().unwrap(),
+                    ctx.repo_path(),
+                    &ApplyOptions {
+                        force_copy: true,
+                        name_override: Some(name.to_owned()),
+                        merge: true,
+                        ..ApplyOptions::default()
+                    },
+                )
+                .unwrap();
+            }
+
+            let original_json = fs::read(ctx.repo_path().join("settings.json")).unwrap();
+            let local_dir = ctx.repo_path().join(STATE_DIR).join(OVERLAYS_DIR);
+            let external_dir = state::external_state_dir_for_target(ctx.repo_path()).unwrap();
+            let original_states: Vec<_> = ["first", "second"]
+                .into_iter()
+                .flat_map(|name| {
+                    [
+                        local_dir.join(format!("{name}.ccl")),
+                        external_dir.join(format!("{name}.ccl")),
+                    ]
+                })
+                .map(|path| (path.clone(), fs::read(path).unwrap()))
+                .collect();
+            let original_exclude = fs::read(ctx.repo_path().join(".git/info/exclude")).unwrap();
+
+            fs::write(first.path().join("settings.json"), "not-json").unwrap();
+            let result = apply_overlay(
+                first.path().to_str().unwrap(),
+                ctx.repo_path(),
+                &ApplyOptions {
+                    force_copy: true,
+                    name_override: Some("first".to_owned()),
+                    reapply: true,
+                    ..ApplyOptions::default()
+                },
+            );
+
+            assert!(result.is_err(), "reapply should fail on invalid JSON");
+            assert_eq!(
+                fs::read(ctx.repo_path().join("settings.json")).unwrap(),
+                original_json
+            );
+            for (path, contents) in original_states {
+                assert_eq!(fs::read(path).unwrap(), contents);
+            }
+            assert_eq!(
+                fs::read(ctx.repo_path().join(".git/info/exclude")).unwrap(),
+                original_exclude
+            );
+        }
+
+        #[test]
+        fn reapply_snapshot_rejects_traversal_before_reading_merge_target() {
+            let ctx = TestContext::new();
+            let outside = ctx.repo_path().parent().unwrap().join("outside.json");
+            fs::write(&outside, "keep").unwrap();
+            let mut previous = OverlayState::new(
+                "unsafe".to_owned(),
+                OverlaySource::Local {
+                    path: ctx.repo_path().to_path_buf(),
+                    source_name: None,
+                },
+            );
+            let target = PathBuf::from("../outside.json");
+            previous.add_file(FileEntry {
+                source: PathBuf::new(),
+                target: target.clone(),
+                link_type: LinkType::Merged,
+                entry_type: EntryType::File,
+            });
+            previous.set_merge_json(target, "{}".to_owned());
+
+            assert!(ReapplyRollbackGuard::new(ctx.repo_path(), &previous).is_err());
+            assert_eq!(fs::read_to_string(outside).unwrap(), "keep");
         }
     }
 }

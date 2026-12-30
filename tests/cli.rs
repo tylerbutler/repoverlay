@@ -5473,6 +5473,812 @@ fn merge_json_with_existing_repo_file() {
 }
 
 #[test]
+fn removing_merged_overlay_restores_preexisting_json_and_preserves_unrelated_edits() {
+    let ctx = TestContext::new().with_overlay(&[(
+        "settings.json",
+        r#"{"settings":{"managed":"overlay","added":true}}"#,
+    )]);
+    ctx.create_repo_file(
+        "settings.json",
+        r#"{"settings":{"managed":"repo","unrelated":"keep"}}"#,
+    );
+
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", ctx.overlay_source(), "--name", "merged"])
+        .args([
+            "--target",
+            ctx.repo_path().to_str().unwrap(),
+            "--copy",
+            "--merge",
+        ])
+        .assert()
+        .success();
+
+    ctx.create_repo_file(
+        "settings.json",
+        r#"{"settings":{"managed":"overlay","added":true,"user_edit":42,"unrelated":"edited"}}"#,
+    );
+
+    cargo_bin_cmd!("repoverlay")
+        .args(["remove", "merged", "--target"])
+        .arg(ctx.repo_path())
+        .assert()
+        .success();
+
+    let content: serde_json::Value = serde_json::from_str(&ctx.read_file("settings.json")).unwrap();
+    assert_eq!(content["settings"]["managed"], "repo");
+    assert_eq!(content["settings"]["unrelated"], "edited");
+    assert_eq!(content["settings"]["user_edit"], 42);
+    assert!(content["settings"].get("added").is_none());
+}
+
+#[test]
+fn removing_merged_overlay_preserves_a_user_edited_owned_key() {
+    let ctx = TestContext::new().with_overlay(&[("settings.json", r#"{"key":"overlay"}"#)]);
+    ctx.create_repo_file("settings.json", r#"{"key":"repo"}"#);
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", ctx.overlay_source(), "--name", "edited"])
+        .args([
+            "--target",
+            ctx.repo_path().to_str().unwrap(),
+            "--copy",
+            "--merge",
+        ])
+        .assert()
+        .success();
+
+    ctx.create_repo_file("settings.json", r#"{"key":"user"}"#);
+    cargo_bin_cmd!("repoverlay")
+        .args(["remove", "edited", "--target"])
+        .arg(ctx.repo_path())
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("/key"));
+
+    let content: serde_json::Value = serde_json::from_str(&ctx.read_file("settings.json")).unwrap();
+    assert_eq!(content["key"], "user");
+}
+
+#[test]
+fn overlapping_nested_merges_transfer_original_value_in_both_removal_orders() {
+    for remove_first in ["first", "second"] {
+        let ctx = TestContext::new();
+        let first = common::create_overlay_dir(&[("settings.json", r#"{"a":{"x":2}}"#)]);
+        let second = common::create_overlay_dir(&[("settings.json", r#"{"a":{"y":3}}"#)]);
+        ctx.create_repo_file("settings.json", r#"{"a":1}"#);
+
+        cargo_bin_cmd!("repoverlay")
+            .args(["apply", first.path().to_str().unwrap(), "--name", "first"])
+            .args([
+                "--target",
+                ctx.repo_path().to_str().unwrap(),
+                "--copy",
+                "--merge",
+            ])
+            .assert()
+            .success();
+        cargo_bin_cmd!("repoverlay")
+            .args(["apply", second.path().to_str().unwrap(), "--name", "second"])
+            .args([
+                "--target",
+                ctx.repo_path().to_str().unwrap(),
+                "--copy",
+                "--merge",
+            ])
+            .assert()
+            .success();
+
+        cargo_bin_cmd!("repoverlay")
+            .args(["remove", remove_first, "--target"])
+            .arg(ctx.repo_path())
+            .assert()
+            .success();
+        if remove_first == "first" {
+            let current: serde_json::Value =
+                serde_json::from_str(&ctx.read_file("settings.json")).unwrap();
+            assert_eq!(current["a"], serde_json::json!({"y": 3}));
+            cargo_bin_cmd!("repoverlay")
+                .args(["remove", "second", "--target"])
+                .arg(ctx.repo_path())
+                .assert()
+                .success();
+        } else {
+            cargo_bin_cmd!("repoverlay")
+                .args(["remove", "first", "--target"])
+                .arg(ctx.repo_path())
+                .assert()
+                .success();
+        }
+        let final_value: serde_json::Value =
+            serde_json::from_str(&ctx.read_file("settings.json")).unwrap();
+        assert_eq!(final_value["a"], 1);
+    }
+}
+
+#[test]
+fn nested_type_changes_restore_original_json_after_both_removal_orders() {
+    let cases = [
+        (
+            serde_json::json!(null),
+            serde_json::json!({"x": 1}),
+            serde_json::json!(2),
+        ),
+        (
+            serde_json::json!(0),
+            serde_json::json!({"x": 1}),
+            serde_json::json!(2),
+        ),
+        (
+            serde_json::json!({}),
+            serde_json::json!({"x": 1}),
+            serde_json::Value::Null,
+        ),
+        (
+            serde_json::json!({"x": 0}),
+            serde_json::json!(5),
+            serde_json::json!({"y": 2}),
+        ),
+    ];
+
+    for (base, first_value, second_value) in cases {
+        for order in [["first", "second"], ["second", "first"]] {
+            let ctx = TestContext::new();
+            let base_json = serde_json::json!({"a": base}).to_string();
+            let first_json = serde_json::json!({"a": first_value}).to_string();
+            let second_json = serde_json::json!({"a": second_value}).to_string();
+            let first = common::create_overlay_dir(&[("settings.json", &first_json)]);
+            let second = common::create_overlay_dir(&[("settings.json", &second_json)]);
+            ctx.create_repo_file("settings.json", &base_json);
+
+            for (name, overlay) in [("first", &first), ("second", &second)] {
+                cargo_bin_cmd!("repoverlay")
+                    .args(["apply", overlay.path().to_str().unwrap(), "--name", name])
+                    .args([
+                        "--target",
+                        ctx.repo_path().to_str().unwrap(),
+                        "--copy",
+                        "--merge",
+                    ])
+                    .assert()
+                    .success();
+            }
+
+            for name in order {
+                cargo_bin_cmd!("repoverlay")
+                    .args(["remove", name, "--target"])
+                    .arg(ctx.repo_path())
+                    .assert()
+                    .success();
+            }
+            let final_value: serde_json::Value =
+                serde_json::from_str(&ctx.read_file("settings.json")).unwrap();
+            assert_eq!(final_value["a"], base);
+        }
+    }
+}
+
+#[test]
+fn overlapping_same_key_merges_restore_base_in_both_removal_orders() {
+    for remove_first in ["first", "second"] {
+        let ctx = TestContext::new();
+        let first = common::create_overlay_dir(&[("settings.json", r#"{"key":1}"#)]);
+        let second = common::create_overlay_dir(&[("settings.json", r#"{"key":2}"#)]);
+        ctx.create_repo_file("settings.json", r#"{"key":0}"#);
+
+        for (name, overlay) in [("first", &first), ("second", &second)] {
+            cargo_bin_cmd!("repoverlay")
+                .args(["apply", overlay.path().to_str().unwrap(), "--name", name])
+                .args([
+                    "--target",
+                    ctx.repo_path().to_str().unwrap(),
+                    "--copy",
+                    "--merge",
+                ])
+                .assert()
+                .success();
+        }
+        cargo_bin_cmd!("repoverlay")
+            .args(["remove", remove_first, "--target"])
+            .arg(ctx.repo_path())
+            .assert()
+            .success();
+        if remove_first == "first" {
+            cargo_bin_cmd!("repoverlay")
+                .args(["remove", "second", "--target"])
+                .arg(ctx.repo_path())
+                .assert()
+                .success();
+        } else {
+            cargo_bin_cmd!("repoverlay")
+                .args(["remove", "first", "--target"])
+                .arg(ctx.repo_path())
+                .assert()
+                .success();
+        }
+        let final_value: serde_json::Value =
+            serde_json::from_str(&ctx.read_file("settings.json")).unwrap();
+        assert_eq!(final_value["key"], 0);
+    }
+}
+
+#[test]
+fn three_overlapping_merges_transfer_original_only_to_next_writer() {
+    let ctx = TestContext::new();
+    ctx.create_repo_file("settings.json", r#"{"key":0}"#);
+    for (name, value) in [("first", 1), ("second", 2), ("third", 3)] {
+        let overlay =
+            common::create_overlay_dir(&[("settings.json", &format!(r#"{{"key":{value}}}"#))]);
+        cargo_bin_cmd!("repoverlay")
+            .args(["apply", overlay.path().to_str().unwrap(), "--name", name])
+            .args([
+                "--target",
+                ctx.repo_path().to_str().unwrap(),
+                "--copy",
+                "--merge",
+            ])
+            .assert()
+            .success();
+    }
+    for name in ["first", "second"] {
+        cargo_bin_cmd!("repoverlay")
+            .args(["remove", name, "--target"])
+            .arg(ctx.repo_path())
+            .assert()
+            .success();
+        let current: serde_json::Value =
+            serde_json::from_str(&ctx.read_file("settings.json")).unwrap();
+        assert_eq!(current["key"], 3);
+    }
+    cargo_bin_cmd!("repoverlay")
+        .args(["remove", "third", "--target"])
+        .arg(ctx.repo_path())
+        .assert()
+        .success();
+    let final_value: serde_json::Value =
+        serde_json::from_str(&ctx.read_file("settings.json")).unwrap();
+    assert_eq!(final_value["key"], 0);
+}
+
+#[test]
+fn repeated_three_way_writes_transfer_original_to_only_the_next_writer() {
+    let ctx = TestContext::new();
+    ctx.create_repo_file("settings.json", r#"{"key":0}"#);
+    for name in ["first", "second", "third"] {
+        let overlay = common::create_overlay_dir(&[("settings.json", r#"{"key":1}"#)]);
+        cargo_bin_cmd!("repoverlay")
+            .args(["apply", overlay.path().to_str().unwrap(), "--name", name])
+            .args([
+                "--target",
+                ctx.repo_path().to_str().unwrap(),
+                "--copy",
+                "--merge",
+            ])
+            .assert()
+            .success();
+    }
+    for name in ["first", "second"] {
+        cargo_bin_cmd!("repoverlay")
+            .args(["remove", name, "--target"])
+            .arg(ctx.repo_path())
+            .assert()
+            .success();
+    }
+    cargo_bin_cmd!("repoverlay")
+        .args(["remove", "third", "--target"])
+        .arg(ctx.repo_path())
+        .assert()
+        .success();
+    let final_value: serde_json::Value =
+        serde_json::from_str(&ctx.read_file("settings.json")).unwrap();
+    assert_eq!(final_value["key"], 0);
+}
+
+#[test]
+fn an_intervening_user_edit_is_not_skipped_when_rebasing_merge_history() {
+    let ctx = TestContext::new();
+    ctx.create_repo_file("settings.json", r#"{"key":0}"#);
+    let first = common::create_overlay_dir(&[("settings.json", &format!(r#"{{"key":{}}}"#, 1))]);
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", first.path().to_str().unwrap(), "--name", "first"])
+        .args([
+            "--target",
+            ctx.repo_path().to_str().unwrap(),
+            "--copy",
+            "--merge",
+        ])
+        .assert()
+        .success();
+    ctx.create_repo_file("settings.json", r#"{"key":9}"#);
+    for (name, value) in [("second", 1), ("third", 1)] {
+        let overlay =
+            common::create_overlay_dir(&[("settings.json", &format!(r#"{{"key":{value}}}"#))]);
+        cargo_bin_cmd!("repoverlay")
+            .args(["apply", overlay.path().to_str().unwrap(), "--name", name])
+            .args([
+                "--target",
+                ctx.repo_path().to_str().unwrap(),
+                "--copy",
+                "--merge",
+            ])
+            .assert()
+            .success();
+    }
+
+    for name in ["first", "second"] {
+        cargo_bin_cmd!("repoverlay")
+            .args(["remove", name, "--target"])
+            .arg(ctx.repo_path())
+            .assert()
+            .success();
+    }
+    cargo_bin_cmd!("repoverlay")
+        .args(["remove", "third", "--target"])
+        .arg(ctx.repo_path())
+        .assert()
+        .success();
+    let final_value: serde_json::Value =
+        serde_json::from_str(&ctx.read_file("settings.json")).unwrap();
+    assert_eq!(final_value["key"], 9);
+}
+
+#[test]
+fn removing_parent_merge_preserves_a_later_nested_merge_and_user_key() {
+    let ctx = TestContext::new();
+    let first = common::create_overlay_dir(&[("settings.json", r#"{"a":5}"#)]);
+    let second = common::create_overlay_dir(&[("settings.json", r#"{"a":{"x":3}}"#)]);
+    ctx.create_repo_file("settings.json", r#"{"a":{"unrelated":1}}"#);
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", first.path().to_str().unwrap(), "--name", "first"])
+        .args([
+            "--target",
+            ctx.repo_path().to_str().unwrap(),
+            "--copy",
+            "--merge",
+        ])
+        .assert()
+        .success();
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", second.path().to_str().unwrap(), "--name", "second"])
+        .args([
+            "--target",
+            ctx.repo_path().to_str().unwrap(),
+            "--copy",
+            "--merge",
+        ])
+        .assert()
+        .success();
+
+    ctx.create_repo_file("settings.json", r#"{"a":{"x":3,"user":9}}"#);
+    cargo_bin_cmd!("repoverlay")
+        .args(["remove", "first", "--target"])
+        .arg(ctx.repo_path())
+        .assert()
+        .success();
+    let current: serde_json::Value = serde_json::from_str(&ctx.read_file("settings.json")).unwrap();
+    assert_eq!(
+        current["a"],
+        serde_json::json!({"unrelated": 1, "x": 3, "user": 9})
+    );
+}
+
+#[test]
+fn removing_parent_merge_preserves_changed_or_deleted_parent() {
+    for edited in [r#"{"a":99}"#, r#"{"user":9}"#] {
+        let ctx = TestContext::new();
+        let first = common::create_overlay_dir(&[("settings.json", r#"{"a":5}"#)]);
+        let second = common::create_overlay_dir(&[("settings.json", r#"{"a":{"x":3}}"#)]);
+        ctx.create_repo_file("settings.json", r#"{"a":{"unrelated":1}}"#);
+        for (name, overlay) in [("first", &first), ("second", &second)] {
+            cargo_bin_cmd!("repoverlay")
+                .args(["apply", overlay.path().to_str().unwrap(), "--name", name])
+                .args([
+                    "--target",
+                    ctx.repo_path().to_str().unwrap(),
+                    "--copy",
+                    "--merge",
+                ])
+                .assert()
+                .success();
+        }
+        ctx.create_repo_file("settings.json", edited);
+        cargo_bin_cmd!("repoverlay")
+            .args(["remove", "first", "--target"])
+            .arg(ctx.repo_path())
+            .assert()
+            .success()
+            .stderr(predicate::str::contains("/a"));
+        let current: serde_json::Value =
+            serde_json::from_str(&ctx.read_file("settings.json")).unwrap();
+        let expected: serde_json::Value = serde_json::from_str(edited).unwrap();
+        assert_eq!(current, expected);
+    }
+}
+
+#[test]
+fn removing_scalar_to_object_merge_preserves_later_user_children() {
+    for current in [r#"{"a":{}}"#, r#"{"a":{"y":3}}"#] {
+        let ctx = TestContext::new();
+        let overlay = common::create_overlay_dir(&[("settings.json", r#"{"a":{"x":2}}"#)]);
+        ctx.create_repo_file("settings.json", r#"{"a":1}"#);
+        cargo_bin_cmd!("repoverlay")
+            .args([
+                "apply",
+                overlay.path().to_str().unwrap(),
+                "--name",
+                "scalar-object",
+            ])
+            .args([
+                "--target",
+                ctx.repo_path().to_str().unwrap(),
+                "--copy",
+                "--merge",
+            ])
+            .assert()
+            .success();
+        ctx.create_repo_file("settings.json", current);
+        cargo_bin_cmd!("repoverlay")
+            .args(["remove", "scalar-object", "--target"])
+            .arg(ctx.repo_path())
+            .assert()
+            .success();
+        let final_value: serde_json::Value =
+            serde_json::from_str(&ctx.read_file("settings.json")).unwrap();
+        let expected: serde_json::Value = serde_json::from_str(current).unwrap();
+        assert_eq!(final_value, expected);
+    }
+}
+
+#[test]
+fn removing_merge_preserves_user_deletion_from_existing_object() {
+    let ctx =
+        TestContext::new().with_overlay(&[("settings.json", r#"{"settings":{"managed":2}}"#)]);
+    ctx.create_repo_file("settings.json", r#"{"settings":{"unrelated":1}}"#);
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", ctx.overlay_source(), "--name", "delete-edit"])
+        .args([
+            "--target",
+            ctx.repo_path().to_str().unwrap(),
+            "--copy",
+            "--merge",
+        ])
+        .assert()
+        .success();
+    ctx.create_repo_file("settings.json", r#"{"settings":{"managed":2}}"#);
+    cargo_bin_cmd!("repoverlay")
+        .args(["remove", "delete-edit", "--target"])
+        .arg(ctx.repo_path())
+        .assert()
+        .success();
+    let final_value: serde_json::Value =
+        serde_json::from_str(&ctx.read_file("settings.json")).unwrap();
+    assert_eq!(final_value, serde_json::json!({"settings":{}}));
+}
+
+#[test]
+fn removing_merge_preserves_new_object_children_and_does_not_restore_user_deletions() {
+    let ctx =
+        TestContext::new().with_overlay(&[("settings.json", r#"{"settings":{"managed":1}}"#)]);
+    ctx.create_repo_file("settings.json", r#"{"settings":{"unrelated":1}}"#);
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", ctx.overlay_source(), "--name", "object-edit"])
+        .args([
+            "--target",
+            ctx.repo_path().to_str().unwrap(),
+            "--copy",
+            "--merge",
+        ])
+        .assert()
+        .success();
+    ctx.create_repo_file("settings.json", r#"{"settings":{"managed":1,"user":2}}"#);
+    cargo_bin_cmd!("repoverlay")
+        .args(["remove", "object-edit", "--target"])
+        .arg(ctx.repo_path())
+        .assert()
+        .success();
+    let current: serde_json::Value = serde_json::from_str(&ctx.read_file("settings.json")).unwrap();
+    assert_eq!(current, serde_json::json!({"settings":{"user":2}}));
+}
+
+#[test]
+fn identical_overlapping_merge_writes_keep_owner_until_last_removal() {
+    let ctx = TestContext::new();
+    let first = common::create_overlay_dir(&[("settings.json", r#"{"key":"same"}"#)]);
+    let second = common::create_overlay_dir(&[("settings.json", r#"{"key":"same"}"#)]);
+    ctx.create_repo_file("settings.json", r#"{"key":"base"}"#);
+
+    for (name, overlay) in [("first", &first), ("second", &second)] {
+        cargo_bin_cmd!("repoverlay")
+            .args(["apply", overlay.path().to_str().unwrap(), "--name", name])
+            .args([
+                "--target",
+                ctx.repo_path().to_str().unwrap(),
+                "--copy",
+                "--merge",
+            ])
+            .assert()
+            .success();
+    }
+    cargo_bin_cmd!("repoverlay")
+        .args(["remove", "first", "--target"])
+        .arg(ctx.repo_path())
+        .assert()
+        .success();
+    let current: serde_json::Value = serde_json::from_str(&ctx.read_file("settings.json")).unwrap();
+    assert_eq!(current["key"], "same");
+
+    cargo_bin_cmd!("repoverlay")
+        .args(["remove", "second", "--target"])
+        .arg(ctx.repo_path())
+        .assert()
+        .success();
+    let original: serde_json::Value =
+        serde_json::from_str(&ctx.read_file("settings.json")).unwrap();
+    assert_eq!(original["key"], "base");
+}
+
+#[test]
+fn removing_copy_overlay_does_not_delete_file_with_later_merge_owner() {
+    for legacy in [false, true] {
+        let ctx = TestContext::new();
+        let first = common::create_overlay_dir(&[("settings.json", r#"{"first":true}"#)]);
+        let second = common::create_overlay_dir(&[("settings.json", r#"{"second":true}"#)]);
+        cargo_bin_cmd!("repoverlay")
+            .args(["apply", first.path().to_str().unwrap(), "--name", "first"])
+            .args(["--target", ctx.repo_path().to_str().unwrap(), "--copy"])
+            .assert()
+            .success();
+        cargo_bin_cmd!("repoverlay")
+            .args(["apply", second.path().to_str().unwrap(), "--name", "second"])
+            .args([
+                "--target",
+                ctx.repo_path().to_str().unwrap(),
+                "--copy",
+                "--merge",
+            ])
+            .assert()
+            .success();
+        if legacy {
+            let state_path = ctx.repo_path().join(".repoverlay/overlays/second.ccl");
+            let content = std::fs::read_to_string(&state_path).unwrap();
+            let old = content.split("merge_json =").next().unwrap().to_string();
+            std::fs::write(state_path, old).unwrap();
+        }
+
+        cargo_bin_cmd!("repoverlay")
+            .args(["remove", "first", "--target"])
+            .arg(ctx.repo_path())
+            .assert()
+            .success();
+        let current: serde_json::Value =
+            serde_json::from_str(&ctx.read_file("settings.json")).unwrap();
+        assert_eq!(current["first"], true);
+        assert_eq!(current["second"], true);
+    }
+}
+
+#[test]
+fn failed_apply_after_merge_restores_exact_json_bytes() {
+    let ctx = TestContext::new().with_overlay(&[("settings.json", r#"{"new":true}"#)]);
+    let original = "{\n  \"existing\" : true\n}\n";
+    ctx.create_repo_file("settings.json", original);
+    std::fs::write(ctx.repo_path().join(".git/info/exclude"), [0xff]).unwrap();
+
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", ctx.overlay_source(), "--name", "rollback"])
+        .args([
+            "--target",
+            ctx.repo_path().to_str().unwrap(),
+            "--copy",
+            "--merge",
+        ])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("1 added"));
+
+    assert_eq!(ctx.read_file("settings.json"), original);
+    assert!(!ctx.overlay_state_exists("rollback"));
+}
+
+#[test]
+fn restore_reapplies_merged_json_without_merge_flag_and_keeps_original_backup() {
+    let ctx = TestContext::new().with_overlay(&[("settings.json", r#"{"overlay":true}"#)]);
+    let original = r#"{"repo":true}"#;
+    ctx.create_repo_file("settings.json", original);
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", ctx.overlay_source(), "--name", "Restore Merge"])
+        .args([
+            "--target",
+            ctx.repo_path().to_str().unwrap(),
+            "--copy",
+            "--merge",
+        ])
+        .assert()
+        .success();
+
+    let state_path = ctx
+        .repo_path()
+        .join(".repoverlay/overlays/restore-merge.ccl");
+    std::fs::remove_file(state_path).unwrap();
+    cargo_bin_cmd!("repoverlay")
+        .args(["restore", "--target"])
+        .arg(ctx.repo_path())
+        .assert()
+        .success();
+    cargo_bin_cmd!("repoverlay")
+        .args(["remove", "restore-merge", "--target"])
+        .arg(ctx.repo_path())
+        .assert()
+        .success();
+
+    let final_value: serde_json::Value =
+        serde_json::from_str(&ctx.read_file("settings.json")).unwrap();
+    assert_eq!(final_value, serde_json::json!({"repo": true}));
+}
+
+#[test]
+fn restoring_multiple_merged_overlays_preserves_original_prior_values() {
+    let ctx = TestContext::new();
+    ctx.create_repo_file("settings.json", r#"{"key":0}"#);
+    let first = common::create_overlay_dir(&[("settings.json", r#"{"key":1}"#)]);
+    let second = common::create_overlay_dir(&[("settings.json", r#"{"key":2}"#)]);
+    for (name, overlay) in [("first", &first), ("second", &second)] {
+        cargo_bin_cmd!("repoverlay")
+            .args(["apply", overlay.path().to_str().unwrap(), "--name", name])
+            .args([
+                "--target",
+                ctx.repo_path().to_str().unwrap(),
+                "--copy",
+                "--merge",
+            ])
+            .assert()
+            .success();
+    }
+
+    std::fs::remove_dir_all(ctx.repo_path().join(".repoverlay/overlays")).unwrap();
+    cargo_bin_cmd!("repoverlay")
+        .args(["restore", "--target"])
+        .arg(ctx.repo_path())
+        .assert()
+        .success();
+    for name in ["first", "second"] {
+        cargo_bin_cmd!("repoverlay")
+            .args(["remove", name, "--target"])
+            .arg(ctx.repo_path())
+            .assert()
+            .success();
+    }
+    let final_value: serde_json::Value =
+        serde_json::from_str(&ctx.read_file("settings.json")).unwrap();
+    assert_eq!(final_value["key"], 0);
+}
+
+#[test]
+fn restore_does_not_replace_a_merged_json_file_when_source_becomes_invalid() {
+    let ctx = TestContext::new().with_overlay(&[("settings.json", r#"{"overlay":true}"#)]);
+    ctx.create_repo_file("settings.json", r#"{"repo":true}"#);
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", ctx.overlay_source(), "--name", "invalid-restore"])
+        .args([
+            "--target",
+            ctx.repo_path().to_str().unwrap(),
+            "--copy",
+            "--merge",
+        ])
+        .assert()
+        .success();
+    let original = ctx.read_file("settings.json");
+    std::fs::write(ctx.overlay_path().join("settings.json"), "{ not json").unwrap();
+    std::fs::remove_file(
+        ctx.repo_path()
+            .join(".repoverlay/overlays/invalid-restore.ccl"),
+    )
+    .unwrap();
+
+    cargo_bin_cmd!("repoverlay")
+        .args(["restore", "--target"])
+        .arg(ctx.repo_path())
+        .assert()
+        .failure();
+    assert_eq!(ctx.read_file("settings.json"), original);
+    assert!(!ctx.overlay_state_exists("invalid-restore"));
+}
+
+#[test]
+fn legacy_merged_state_removal_warns_and_leaves_json_untouched() {
+    let ctx = TestContext::new().with_overlay(&[("settings.json", r#"{"overlay":true}"#)]);
+    ctx.create_repo_file("settings.json", r#"{"repo":true}"#);
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", ctx.overlay_source(), "--name", "legacy"])
+        .args([
+            "--target",
+            ctx.repo_path().to_str().unwrap(),
+            "--copy",
+            "--merge",
+        ])
+        .assert()
+        .success();
+    let state_path = ctx.repo_path().join(".repoverlay/overlays/legacy.ccl");
+    let current_state = std::fs::read_to_string(&state_path).unwrap();
+    let legacy_state = current_state
+        .split("merge_json =")
+        .next()
+        .expect("new state contains merge_json")
+        .to_string();
+    std::fs::write(state_path, legacy_state).unwrap();
+
+    let output = cargo_bin_cmd!("repoverlay")
+        .args(["remove", "legacy", "--target"])
+        .arg(ctx.repo_path())
+        .assert()
+        .success()
+        .get_output()
+        .stderr
+        .clone();
+    assert!(String::from_utf8_lossy(&output).contains("legacy merged JSON"));
+    let current: serde_json::Value = serde_json::from_str(&ctx.read_file("settings.json")).unwrap();
+    assert_eq!(current["overlay"], true);
+    assert_eq!(current["repo"], true);
+}
+
+#[test]
+fn edit_remove_undoes_merge_using_shared_ownership_data() {
+    let ctx = TestContext::new().with_overlay(&[("settings.json", r#"{"overlay":true}"#)]);
+    ctx.create_repo_file("settings.json", r#"{"repo":true}"#);
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", ctx.overlay_source(), "--name", "edit-merge"])
+        .args([
+            "--target",
+            ctx.repo_path().to_str().unwrap(),
+            "--copy",
+            "--merge",
+        ])
+        .assert()
+        .success();
+
+    cargo_bin_cmd!("repoverlay")
+        .args(["edit", "remove", "edit-merge", "settings.json", "--target"])
+        .arg(ctx.repo_path())
+        .assert()
+        .success();
+    let current: serde_json::Value = serde_json::from_str(&ctx.read_file("settings.json")).unwrap();
+    assert_eq!(current, serde_json::json!({"repo": true}));
+}
+
+#[cfg(unix)]
+#[test]
+fn merged_json_removal_rejects_a_swapped_leaf_symlink() {
+    let ctx = TestContext::new().with_overlay(&[("settings.json", r#"{"overlay":true}"#)]);
+    ctx.create_repo_file("settings.json", r#"{"repo":true}"#);
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", ctx.overlay_source(), "--name", "symlink-merge"])
+        .args([
+            "--target",
+            ctx.repo_path().to_str().unwrap(),
+            "--copy",
+            "--merge",
+        ])
+        .assert()
+        .success();
+
+    let outside = ctx.repo_path().join(".git/outside-merge.json");
+    std::fs::write(&outside, r#"{"outside":true}"#).unwrap();
+    std::fs::remove_file(ctx.repo_path().join("settings.json")).unwrap();
+    std::os::unix::fs::symlink(&outside, ctx.repo_path().join("settings.json")).unwrap();
+
+    cargo_bin_cmd!("repoverlay")
+        .args(["remove", "symlink-merge", "--target"])
+        .arg(ctx.repo_path())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Unsafe merged JSON target"));
+    assert_eq!(
+        std::fs::read_to_string(outside).unwrap(),
+        r#"{"outside":true}"#
+    );
+    assert!(ctx.overlay_state_exists("symlink-merge"));
+}
+
+#[test]
 fn json_conflict_without_merge_flag_fails() {
     let ctx = TestContext::new().with_overlay(&[("settings.json", r#"{"key": "value"}"#)]);
 

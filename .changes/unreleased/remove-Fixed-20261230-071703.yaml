@@ -1,0 +1,4 @@
+component: remove
+kind: Fixed
+body: Undo merged JSON keys on overlay removal while preserving unrelated changes.
+time: 2026-12-30T07:17:03.170148422Z

@@ -369,15 +369,23 @@ pub(crate) fn remove_files_from_overlay(
 
         // Capture entry type before removing from state — validation above
         // guarantees the entry exists, so expect() is safe here.
-        let entry_type = state
+        let entry = state
             .file_entries()
             .iter()
             .find(|e| e.target == *file)
             .expect("validated file must exist in state")
-            .entry_type;
+            .clone();
+        let entry_type = entry.entry_type;
 
         if file_path.exists() || file_path.is_symlink() {
-            if entry_type == EntryType::Directory {
+            if entry.link_type == LinkType::Merged {
+                let _ = crate::remove::undo_merged_file(&target, &state, file)?;
+            } else if crate::remove::other_overlay_merges_target(&target, &state.name, file)? {
+                eprintln!(
+                    "Warning: preserving {} because another overlay has a merged file there",
+                    file.display()
+                );
+            } else if entry_type == EntryType::Directory {
                 if file_path.is_symlink() {
                     #[cfg(unix)]
                     fs::remove_file(&file_path).with_context(|| {
