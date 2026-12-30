@@ -1,11 +1,13 @@
 use anyhow::{Context, Result, bail};
 use colored::Colorize;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::config::load_config;
 use crate::library;
 use crate::overlay_repo::copy_dir_recursive;
+use crate::path_safety::validate_path_component;
+use crate::remove::validate_removal_target;
 use crate::sources::SourceManager;
 use crate::state::{
     EntryType, LinkType, OverlaySource, load_overlay_state, normalize_overlay_name,
@@ -36,36 +38,52 @@ pub(crate) fn handle_move_command(
 
     // Determine destination name
     let dest_name = name_override.unwrap_or(overlay);
+    validate_path_component(dest_name)
+        .with_context(|| format!("Invalid destination name: '{dest_name}'"))?;
 
     // Parse and resolve destination
     let destination = parse_destination(to, &target, dest_name, target_repo)?;
 
     // Check for circular move (same location)
-    if let Destination::Library { ref path } = destination {
-        if let OverlaySource::Library { .. } = &state.source
-            && name_override.is_none()
-        {
-            eprintln!(
-                "{} Overlay '{}' is already in the library — nothing to do.",
-                "Warning:".yellow(),
-                overlay
-            );
-            return Ok(());
-        }
-        // Also check if the source path IS the destination
-        if current_source_path.exists()
-            && path.exists()
-            && paths_equivalent(&current_source_path, path)
-        {
-            eprintln!(
-                "{} Source and destination are the same — nothing to do.",
-                "Warning:".yellow(),
-            );
-            return Ok(());
-        }
+    if matches!(destination, Destination::Library { .. })
+        && matches!(state.source, OverlaySource::Library { .. })
+        && name_override.is_none()
+    {
+        eprintln!(
+            "{} Overlay '{}' is already in the library — nothing to do.",
+            "Warning:".yellow(),
+            overlay
+        );
+        return Ok(());
     }
 
     let dest_path = destination.path();
+
+    // `--force` deletes the destination and a finished move deletes the source,
+    // so overlapping paths would destroy the overlay's only copy.
+    let resolved_source = resolve_path(&current_source_path)?;
+    let resolved_dest = resolve_path(dest_path)?;
+    if resolved_source == resolved_dest {
+        eprintln!(
+            "{} Source and destination are the same — nothing to do.",
+            "Warning:".yellow(),
+        );
+        return Ok(());
+    }
+    if resolved_source.starts_with(&resolved_dest) || resolved_dest.starts_with(&resolved_source) {
+        bail!(
+            "Cannot move overlay: source and destination must not contain each other.\n\
+             Source:      {}\n\
+             Destination: {}",
+            resolved_source.display(),
+            resolved_dest.display()
+        );
+    }
+
+    // Relinking replaces files at these paths, so check them all up front.
+    for entry in state.file_entries() {
+        validate_removal_target(&target, &entry.target)?;
+    }
 
     if dry_run {
         println!("{} Dry run — would move overlay:", "Note:".yellow());
@@ -339,6 +357,10 @@ fn parse_target_repo(target_repo: &str) -> Result<(String, String)> {
             "--target-repo must be in 'org/repo' format (e.g. acme/my-app), got: '{target_repo}'"
         );
     }
+    for part in [org, repo] {
+        validate_path_component(part)
+            .with_context(|| format!("Invalid --target-repo: '{target_repo}'"))?;
+    }
     Ok((org.to_string(), repo.to_string()))
 }
 
@@ -362,10 +384,53 @@ fn resolve_source_path(target: &Path, source: &OverlaySource) -> Result<PathBuf>
     }
 }
 
-/// Check if two paths point to the same location.
-fn paths_equivalent(a: &Path, b: &Path) -> bool {
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
+/// Resolve symlinks and `..` in a path whose trailing components may not exist.
+fn resolve_path(path: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(path)
+        .with_context(|| format!("Failed to resolve path: {}", path.display()))?;
+
+    let mut resolved = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Prefix(_) | Component::RootDir => resolved.push(component),
+            Component::Normal(_) => {
+                resolved.push(component);
+                if let Ok(canonical) = resolved.canonicalize() {
+                    resolved = canonical;
+                }
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_target_repo_rejects_path_traversal() {
+        assert!(parse_target_repo("acme/my-app").is_ok());
+        for bad in ["../..", "acme/..", "acme/../other"] {
+            assert!(parse_target_repo(bad).is_err(), "should reject {bad}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_path_follows_symlinks_before_missing_components() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir(root.join("real")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+
+        assert_eq!(
+            resolve_path(&root.join("link/missing/../new")).unwrap(),
+            root.join("real/new")
+        );
     }
 }
