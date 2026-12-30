@@ -8900,3 +8900,101 @@ profiles =
         .stderr(predicate::str::contains("plugin resolution failed"));
     assert_eq!(fs::read_to_string(&placed).unwrap(), "# v2");
 }
+
+// ──────────────────────────────────────────────
+// Edit remove — path safety
+// ──────────────────────────────────────────────
+
+/// Applies an overlay named `t` and moves `sub/f.txt` out of the way so its
+/// parent directory can be replaced.
+#[cfg(unix)]
+fn apply_and_replace_sub_with_symlink(ctx: &TestContext, outside: &std::path::Path) {
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", ctx.overlay_source()])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .args(["--name", "t"])
+        .assert()
+        .success();
+
+    let sub = ctx.repo_path().join("sub");
+    fs::remove_dir_all(&sub).unwrap();
+    std::os::unix::fs::symlink(outside, &sub).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn edit_remove_rejects_symlinked_parent_without_removing_anything() {
+    let ctx = TestContext::new().with_overlay(&[("safe.txt", "safe"), ("sub/f.txt", "x")]);
+    let outside = tempfile::TempDir::new().unwrap();
+    let victim = outside.path().join("f.txt");
+    fs::write(&victim, "keep me").unwrap();
+    apply_and_replace_sub_with_symlink(&ctx, outside.path());
+
+    let state_file = ctx.repo_path().join(".repoverlay/overlays/t.ccl");
+    let state_before = fs::read_to_string(&state_file).unwrap();
+
+    // The safe path comes first: validation must cover every path before any
+    // file is deleted.
+    cargo_bin_cmd!("repoverlay")
+        .args(["edit", "remove", "t", "safe.txt", "sub/f.txt"])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("must not contain symlinks"));
+
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
+    assert!(ctx.is_symlink("safe.txt"));
+    assert_eq!(fs::read_to_string(&state_file).unwrap(), state_before);
+}
+
+#[cfg(unix)]
+#[test]
+fn edit_remove_dry_run_rejects_symlinked_parent() {
+    let ctx = TestContext::new().with_overlay(&[("sub/f.txt", "x")]);
+    let outside = tempfile::TempDir::new().unwrap();
+    apply_and_replace_sub_with_symlink(&ctx, outside.path());
+
+    cargo_bin_cmd!("repoverlay")
+        .args(["edit", "remove", "t", "sub/f.txt", "--dry-run"])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("must not contain symlinks"));
+}
+
+#[test]
+fn edit_remove_rejects_state_target_outside_repository() {
+    let ctx = TestContext::new().with_overlay(&[("f.txt", "x")]);
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", ctx.overlay_source()])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .args(["--name", "t"])
+        .assert()
+        .success();
+
+    let outside = tempfile::Builder::new()
+        .tempdir_in(ctx.repo_path().parent().unwrap())
+        .unwrap();
+    let victim = outside.path().join("f.txt");
+    fs::write(&victim, "keep me").unwrap();
+    let escaping = format!(
+        "../{}/f.txt",
+        outside.path().file_name().unwrap().to_str().unwrap()
+    );
+
+    let state_file = ctx.repo_path().join(".repoverlay/overlays/t.ccl");
+    let state = fs::read_to_string(&state_file).unwrap();
+    let tampered = state.replace("target = f.txt", &format!("target = {escaping}"));
+    assert_ne!(state, tampered, "state target should have been rewritten");
+    fs::write(&state_file, &tampered).unwrap();
+
+    cargo_bin_cmd!("repoverlay")
+        .args(["edit", "remove", "t", &escaping])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("must stay within the repository"));
+
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
+    assert_eq!(fs::read_to_string(&state_file).unwrap(), tampered);
+}
