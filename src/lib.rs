@@ -1540,18 +1540,16 @@ fn find_overlapping_target<'a>(
     target: &Path,
     existing_targets: &'a std::collections::HashMap<String, String>,
 ) -> Option<(&'a str, &'a str)> {
-    existing_targets
-        .iter()
-        .find(|(existing, _)| {
-            let existing = Path::new(existing);
-            existing != target && (existing.starts_with(target) || target.starts_with(existing))
-        })
-        .or_else(|| {
-            existing_targets
-                .iter()
-                .find(|(existing, _)| Path::new(existing) == target)
-        })
-        .map(|(path, owner)| (path.as_str(), owner.as_str()))
+    let mut exact = None;
+    for (path, owner) in existing_targets {
+        let existing = Path::new(path);
+        if existing == target {
+            exact = Some((path.as_str(), owner.as_str()));
+        } else if existing.starts_with(target) || target.starts_with(existing) {
+            return Some((path.as_str(), owner.as_str()));
+        }
+    }
+    exact
 }
 
 /// Check overlay files for conflicts with existing (already-applied) overlay targets.
@@ -4975,6 +4973,21 @@ mod tests {
     mod check_files_against_existing_tests {
         use super::*;
         use std::collections::HashMap;
+
+        #[test]
+        fn parent_conflict_takes_precedence_over_exact_match() {
+            let existing = HashMap::from([
+                (".claude".to_string(), "directory-owner".to_string()),
+                (
+                    ".claude/settings.json".to_string(),
+                    "file-owner".to_string(),
+                ),
+            ]);
+            assert_eq!(
+                find_overlapping_target(Path::new(".claude/settings.json"), &existing),
+                Some((".claude", "directory-owner"))
+            );
+        }
 
         #[test]
         fn parent_and_child_paths_conflict_but_siblings_do_not() {
