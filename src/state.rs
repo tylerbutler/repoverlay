@@ -426,6 +426,9 @@ pub(crate) struct OverlayState {
     pub(crate) source: OverlaySource,
     #[serde(default)]
     pub(crate) files: Vec<FileEntry>,
+    /// Undo data for files applied with `--merge`, keyed by repository-relative path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) merge_json: Vec<MergeJsonEntry>,
     /// Files excluded via `edit remove`. These are files that exist in the overlay
     /// source but should be skipped when applying. Persisted in external state so
     /// exclusions survive remove/reapply cycles.
@@ -445,9 +448,33 @@ impl OverlayState {
             applied_at: Timestamp::now(),
             source,
             files: Vec::new(),
+            merge_json: Vec::new(),
             exclusions: Vec::new(),
             removed_at: None,
         }
+    }
+
+    pub(crate) fn merge_json(&self, target: &Path) -> Option<&str> {
+        self.merge_json
+            .iter()
+            .find(|entry| entry.target == target)
+            .map(|entry| entry.data.as_str())
+    }
+
+    pub(crate) fn set_merge_json(&mut self, target: PathBuf, data: String) {
+        if let Some(entry) = self
+            .merge_json
+            .iter_mut()
+            .find(|entry| entry.target == target)
+        {
+            entry.data = data;
+        } else {
+            self.merge_json.push(MergeJsonEntry { target, data });
+        }
+    }
+
+    pub(crate) fn remove_merge_json(&mut self, target: &Path) {
+        self.merge_json.retain(|entry| entry.target != target);
     }
 
     /// Add a file entry to the state.
@@ -458,6 +485,7 @@ impl OverlayState {
     /// Remove a file entry by target path. Returns the removed entry, or None if not found.
     pub(crate) fn remove_file(&mut self, target: &Path) -> Option<FileEntry> {
         if let Some(pos) = self.files.iter().position(|f| f.target == target) {
+            self.remove_merge_json(target);
             Some(self.files.remove(pos))
         } else {
             None
@@ -500,6 +528,12 @@ impl OverlayState {
                 || (e.entry_type == EntryType::Directory && target.starts_with(&e.path))
         })
     }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct MergeJsonEntry {
+    pub(crate) target: PathBuf,
+    pub(crate) data: String,
 }
 
 /// A file entry in the overlay state.
@@ -1209,10 +1243,12 @@ mod tests {
         });
 
         let serialized = sickle::to_string(&state).unwrap();
+        assert!(!serialized.contains("merge_json"));
         let restored: OverlayState = sickle::from_str(&serialized).unwrap();
 
         assert_eq!(restored.name, "test-overlay");
         assert_eq!(restored.files.len(), 2);
+        assert!(restored.merge_json.is_empty());
         assert_eq!(restored.files[0].link_type, LinkType::Symlink);
         assert_eq!(restored.files[1].link_type, LinkType::Copy);
     }
@@ -1467,6 +1503,7 @@ mod tests {
                     entry_type: EntryType::File,
                 },
             ],
+            merge_json: vec![],
             exclusions: vec![],
             removed_at: None,
         };
@@ -1738,6 +1775,7 @@ mappings =
                     entry_type: EntryType::Directory,
                 },
             ],
+            merge_json: vec![],
             exclusions: vec![],
             removed_at: None,
         };
@@ -1839,6 +1877,7 @@ directories =
             source,
             applied_at: Timestamp::now(),
             files: vec![],
+            merge_json: vec![],
             exclusions: vec![],
             removed_at: None,
         };
@@ -1877,6 +1916,7 @@ directories =
             source,
             applied_at: Timestamp::now(),
             files: vec![],
+            merge_json: vec![],
             exclusions: vec![],
             removed_at: None,
         };
@@ -1915,6 +1955,7 @@ directories =
             source: OverlaySource::local(PathBuf::from("/source")),
             applied_at: Timestamp::now(),
             files: vec![],
+            merge_json: vec![],
             exclusions: vec![],
             removed_at: None,
         };
@@ -2404,6 +2445,7 @@ source =
                 link_type: LinkType::Symlink,
                 entry_type: EntryType::File,
             }],
+            merge_json: vec![],
             exclusions: vec![],
             removed_at: None,
         };

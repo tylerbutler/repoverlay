@@ -1,15 +1,18 @@
 use anyhow::{Context, Result, bail};
 use colored::Colorize;
 use log::{debug, trace};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
 use crate::OverlayName;
 use crate::canonicalize_path;
+use crate::json_merge_state::{MergeState, remove_empty_containers, set_pointer};
 use crate::path_safety::{check_no_symlink_ancestors, validate_repo_relative_path};
 use crate::state::{
-    EntryType, META_FILE, OVERLAYS_DIR, STATE_DIR, list_applied_overlays, load_overlay_state,
-    normalize_overlay_name, remove_external_state,
+    EntryType, LinkType, META_FILE, OVERLAYS_DIR, OverlayState, STATE_DIR, list_applied_overlays,
+    load_external_states, load_overlay_state, normalize_overlay_name, remove_external_state,
+    save_external_state, save_overlay_state,
 };
 use crate::update_git_exclude;
 
@@ -346,6 +349,19 @@ fn remove_single_overlay_files(target: &Path, overlays_dir: &Path, name: &str) -
         trace!("removing: {}", file_path.display());
 
         if file_path.exists() || file_path.is_symlink() {
+            if entry.link_type == LinkType::Merged {
+                let _ = undo_merged_file(target, &state, &entry.target)?;
+                continue;
+            }
+            if entry.link_type != LinkType::Merged
+                && other_overlay_merges_target(target, &state.name, &entry.target)?
+            {
+                eprintln!(
+                    "Warning: preserving {} because another overlay has a merged file there",
+                    entry.target.display()
+                );
+                continue;
+            }
             match entry.entry_type {
                 EntryType::Directory => {
                     // For directory entries, check if it's a symlink or a real directory
@@ -371,6 +387,7 @@ fn remove_single_overlay_files(target: &Path, overlays_dir: &Path, name: &str) -
                             format!("Failed to remove directory: {}", file_path.display())
                         })?;
                     }
+
                     println!("  {} {}/", "-".red(), entry.target.display());
                 }
                 EntryType::File => {
@@ -435,6 +452,243 @@ fn remove_single_overlay_files(target: &Path, overlays_dir: &Path, name: &str) -
     );
 
     Ok(())
+}
+
+/// Undo one JSON merge, leaving values still managed by newer overlays intact.
+pub(crate) fn undo_merged_file(
+    target: &Path,
+    state: &OverlayState,
+    target_rel: &Path,
+) -> Result<bool> {
+    check_no_symlink_ancestors(target, target_rel).with_context(|| {
+        format!(
+            "Unsafe merged JSON target '{}': target paths must stay within the repository and must not contain symlinks",
+            target_rel.display()
+        )
+    })?;
+    let Some(data) = state.merge_json(target_rel) else {
+        eprintln!(
+            "Warning: cannot safely undo legacy merged JSON '{}' from overlay '{}'; leaving it untouched",
+            target_rel.display(),
+            state.name
+        );
+        return Ok(false);
+    };
+    let path = target.join(target_rel);
+    if !path.exists() {
+        return Ok(true);
+    }
+
+    let backup = MergeState::parse(data)?;
+    let content = fs::read_to_string(&path)
+        .with_context(|| format!("Failed to read merged JSON target {}", path.display()))?;
+    let mut current: serde_json::Value = serde_json::from_str(&content)
+        .with_context(|| format!("Failed to parse merged JSON target {}", path.display()))?;
+    let mut active = load_newer_merge_states(target, state)?;
+    if active.iter().any(|candidate| {
+        candidate
+            .state
+            .file_entries()
+            .iter()
+            .any(|entry| entry.link_type == LinkType::Merged && entry.target == target_rel)
+            && candidate.state.merge_json(target_rel).is_none()
+    }) {
+        eprintln!(
+            "Warning: preserving legacy merged JSON '{}' because another overlay has no ownership data",
+            target_rel.display()
+        );
+        return Ok(false);
+    }
+
+    let mut protected = Vec::new();
+    let mut seen_paths = BTreeSet::new();
+    let mut seen_containers = BTreeSet::new();
+    for candidate in &mut active {
+        let Some(candidate_data) = candidate.state.merge_json(target_rel) else {
+            continue;
+        };
+        let mut candidate_backup = MergeState::parse(candidate_data)?;
+        let candidate_paths: Vec<_> = candidate_backup
+            .path_entries()
+            .map(|(path, prior, applied)| {
+                (
+                    path.to_string(),
+                    prior.map(str::to_string),
+                    applied.to_string(),
+                )
+            })
+            .collect();
+        for (container, prior, applied) in backup.containers() {
+            if !seen_containers.contains(container)
+                && (candidate_backup.has_container(container)
+                    || candidate_backup.has_path(container))
+            {
+                seen_containers.insert(container.to_string());
+                candidate_backup.rebase_before_if(container, applied, prior);
+            }
+        }
+        for (owned_path, prior, applied) in backup.path_entries() {
+            for (other_path, _, _) in &candidate_paths {
+                if seen_paths.contains(owned_path) {
+                    continue;
+                }
+                if owned_path == other_path {
+                    seen_paths.insert(owned_path.to_string());
+                    candidate_backup.rebase_before_if(other_path, applied, prior);
+                } else if other_path.starts_with(&format!("{owned_path}/")) {
+                    seen_paths.insert(owned_path.to_string());
+                    candidate_backup.rebase_before_if(owned_path, applied, prior);
+                } else if owned_path.starts_with(&format!("{other_path}/")) {
+                    seen_paths.insert(owned_path.to_string());
+                    candidate_backup
+                        .rebase_descendant_before(other_path, owned_path, applied, prior)?;
+                } else {
+                    continue;
+                }
+                protected.push(other_path.clone());
+            }
+        }
+        candidate
+            .state
+            .set_merge_json(target_rel.to_path_buf(), candidate_backup.serialize()?);
+    }
+
+    let protected_values: Vec<_> = protected
+        .iter()
+        .filter_map(|pointer| {
+            let value = current.pointer(pointer)?;
+            Some((pointer.clone(), serde_json::to_string(value).ok()?))
+        })
+        .collect();
+    let mut restored_paths = Vec::new();
+    for (pointer, prior, applied) in backup.path_entries() {
+        if protected
+            .iter()
+            .any(|other| pointer == other || pointer.starts_with(&format!("{other}/")))
+        {
+            continue;
+        }
+        let has_protected_descendant = protected
+            .iter()
+            .any(|other| other.starts_with(&format!("{pointer}/")));
+        let unchanged = current.pointer(pointer).is_some_and(|value| {
+            serde_json::from_str::<serde_json::Value>(applied)
+                .is_ok_and(|applied| *value == applied)
+        });
+        let current_parent = current.pointer(pointer).cloned();
+        if unchanged {
+            set_pointer(&mut current, pointer, prior)?;
+            restored_paths.push(pointer.to_string());
+        } else if has_protected_descendant
+            && current_parent
+                .as_ref()
+                .is_some_and(serde_json::Value::is_object)
+        {
+            if let (Some(prior), Some(current_value)) = (
+                prior.and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok()),
+                current_parent,
+            ) && prior.is_object()
+            {
+                let combined = crate::json_merge::deep_merge(&prior, &current_value).merged;
+                set_pointer(
+                    &mut current,
+                    pointer,
+                    Some(&serde_json::to_string(&combined)?),
+                )?;
+            }
+            restored_paths.push(pointer.to_string());
+        } else {
+            eprintln!(
+                "Warning: preserving edited merged JSON key '{}' in '{}'",
+                pointer,
+                target_rel.display()
+            );
+        }
+    }
+    for (pointer, value) in protected_values {
+        set_pointer(&mut current, &pointer, Some(&value))?;
+    }
+    remove_empty_containers(&mut current, &backup, &restored_paths)?;
+    crate::state::atomic_write(&path, &serde_json::to_string_pretty(&current)?)?;
+
+    for candidate in active {
+        if candidate.local {
+            save_overlay_state(target, &candidate.state)?;
+        }
+        if candidate.external {
+            let name = normalize_overlay_name(&candidate.state.name)?;
+            save_external_state(target, &name, &candidate.state)?;
+        }
+    }
+    Ok(true)
+}
+
+struct ActiveMergeState {
+    state: OverlayState,
+    local: bool,
+    external: bool,
+}
+
+fn load_newer_merge_states(target: &Path, removed: &OverlayState) -> Result<Vec<ActiveMergeState>> {
+    let mut active: Vec<ActiveMergeState> = load_external_states(target)?
+        .into_iter()
+        .filter(|state| state.name != removed.name && state.applied_at > removed.applied_at)
+        .map(|state| ActiveMergeState {
+            state,
+            local: false,
+            external: true,
+        })
+        .collect();
+    for name in list_applied_overlays(target)? {
+        if name.as_str() == removed.name {
+            continue;
+        }
+        let local = load_overlay_state(target, name.as_str())?;
+        if local.applied_at <= removed.applied_at {
+            continue;
+        }
+        if let Some(existing) = active
+            .iter_mut()
+            .find(|state| state.state.name == local.name)
+        {
+            existing.state = local;
+            existing.local = true;
+        } else {
+            active.push(ActiveMergeState {
+                state: local,
+                local: true,
+                external: false,
+            });
+        }
+    }
+    active.sort_by_key(|candidate| candidate.state.applied_at);
+    Ok(active)
+}
+
+pub(crate) fn other_overlay_merges_target(
+    target: &Path,
+    excluding: &str,
+    target_rel: &Path,
+) -> Result<bool> {
+    for name in list_applied_overlays(target)? {
+        if name.as_str() == excluding {
+            continue;
+        }
+        if load_overlay_state(target, name.as_str())?
+            .file_entries()
+            .iter()
+            .any(|entry| entry.link_type == LinkType::Merged && entry.target == target_rel)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(load_external_states(target)?.iter().any(|state| {
+        state.name != excluding
+            && state
+                .file_entries()
+                .iter()
+                .any(|entry| entry.link_type == LinkType::Merged && entry.target == target_rel)
+    }))
 }
 
 /// Check that a managed path from overlay state is safe to delete: it must stay

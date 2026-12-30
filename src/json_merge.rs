@@ -112,31 +112,51 @@ pub(crate) fn is_json_file(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
 }
 
-/// Read a file, parse as JSON, and return the parsed value.
-/// Returns an error if the file can't be read or isn't valid JSON.
-fn read_json_file(path: &Path) -> Result<Value, JsonMergeError> {
-    let content = std::fs::read_to_string(path).map_err(|source| JsonMergeError::Read {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    serde_json::from_str(&content).map_err(|source| JsonMergeError::Parse {
-        path: path.to_path_buf(),
-        source,
-    })
-}
-
 /// Merge overlay JSON into base JSON and write the result to the target path.
 /// Returns the `MergeResult` with statistics for logging.
+#[cfg(test)]
 pub(crate) fn merge_json_files(
     base_path: &Path,
     overlay_path: &Path,
     target_path: &Path,
 ) -> Result<MergeResult, JsonMergeError> {
-    let base = read_json_file(base_path)?;
-    let overlay = read_json_file(overlay_path)?;
+    merge_json_files_with_pre_write(base_path, overlay_path, target_path, |_, _, _| Ok(()))
+}
+
+pub(crate) fn merge_json_files_with_pre_write(
+    base_path: &Path,
+    overlay_path: &Path,
+    target_path: &Path,
+    before_write: impl FnOnce(&[u8], &Value, &Value) -> anyhow::Result<()>,
+) -> Result<MergeResult, JsonMergeError> {
+    let base_content =
+        std::fs::read_to_string(base_path).map_err(|source| JsonMergeError::Read {
+            path: base_path.to_path_buf(),
+            source,
+        })?;
+    let base = serde_json::from_str(&base_content).map_err(|source| JsonMergeError::Parse {
+        path: base_path.to_path_buf(),
+        source,
+    })?;
+    let overlay_content =
+        std::fs::read_to_string(overlay_path).map_err(|source| JsonMergeError::Read {
+            path: overlay_path.to_path_buf(),
+            source,
+        })?;
+    let overlay =
+        serde_json::from_str(&overlay_content).map_err(|source| JsonMergeError::Parse {
+            path: overlay_path.to_path_buf(),
+            source,
+        })?;
     let result = deep_merge(&base, &overlay);
 
     let output = serde_json::to_string_pretty(&result.merged).map_err(JsonMergeError::Serialize)?;
+    before_write(base_content.as_bytes(), &base, &overlay).map_err(|source| {
+        JsonMergeError::Write {
+            path: target_path.to_path_buf(),
+            source,
+        }
+    })?;
     crate::fs_util::atomic_write(target_path, &output).map_err(|source| JsonMergeError::Write {
         path: target_path.to_path_buf(),
         source,

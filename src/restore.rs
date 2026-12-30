@@ -37,7 +37,8 @@ pub(crate) fn restore_overlays(
     validate_git_repo(&target)?;
 
     // Load external state
-    let external_states = load_external_states(&target)?;
+    let mut external_states = load_external_states(&target)?;
+    external_states.sort_by_key(|state| state.applied_at);
     debug!("found {} external states to restore", external_states.len());
 
     let restorable_profiles = crate::profile_plan::list_restorable_profiles(&target)?;
