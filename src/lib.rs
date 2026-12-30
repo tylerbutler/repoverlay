@@ -201,6 +201,19 @@ fn parse_interactive_input(input: &str) -> InteractiveInput {
     }
 }
 
+fn confirm_overlay_replacement(name: &str) -> Result<()> {
+    use std::io::{self, Write};
+
+    eprint!("Replace existing overlay '{name}'? [y/N] ");
+    io::stderr().flush()?;
+    let mut input = String::new();
+    io::stdin().read_line(&mut input)?;
+    if !input.trim().eq_ignore_ascii_case("y") && !input.trim().eq_ignore_ascii_case("yes") {
+        bail!("Overlay replacement cancelled.");
+    }
+    Ok(())
+}
+
 /// Prompt the user interactively for a file conflict resolution.
 ///
 /// Shows the conflict and lets the user choose to overwrite, skip, diff, or abort.
@@ -668,6 +681,9 @@ pub(crate) fn apply_resolved_overlay(
     let overlays_dir = target.join(STATE_DIR).join(OVERLAYS_DIR);
     let overlay_state_path = overlays_dir.join(format!("{normalized_name}.ccl"));
     if overlay_state_path.exists() {
+        if conflict_strategy == ConflictStrategy::Interactive {
+            confirm_overlay_replacement(&overlay_name)?;
+        }
         if options.reapply {
             remove::remove_overlay_for_reapply(target, &normalized_name)?;
         } else {
@@ -1085,8 +1101,9 @@ pub(crate) fn apply_multiple_overlays(
         }
     }
 
-    // Phase 2: Check for conflicts with already-applied overlays
+    // Phase 2: Check for conflicts and confirm replacements before changing anything.
     let mut existing_targets = load_all_overlay_targets(&target)?;
+    let mut replacements = Vec::new();
     for resolved in sources {
         let config = load_overlay_config(&resolved.path)?;
         let overlay_name = determine_overlay_name(&config, &resolved.path, None)?;
@@ -1097,30 +1114,28 @@ pub(crate) fn apply_multiple_overlays(
             .join(format!("{overlay_name}.ccl"));
 
         if overlay_state_path.exists() {
-            if options.reapply {
-                remove::remove_overlay_for_reapply(&target, &overlay_name)?;
-                existing_targets = load_all_overlay_targets(&target)?;
-            } else {
-                match conflict_strategy {
-                    ConflictStrategy::Force | ConflictStrategy::Interactive => {
-                        println!(
-                            "  {} Removing existing overlay '{}' (batch mode)",
-                            "Force:".yellow(),
-                            overlay_name
-                        );
-                        let overlays_dir = target.join(STATE_DIR).join(OVERLAYS_DIR);
-                        remove_single_overlay(&target, &overlays_dir, &overlay_name)?;
-                        // Reload targets so subsequent conflict checks see fresh state
-                        existing_targets = load_all_overlay_targets(&target)?;
-                    }
-                    ConflictStrategy::Fail | ConflictStrategy::SkipConflicts => {
-                        bail!(
-                            "Overlay '{overlay_name}' is already applied. \
-                             Run 'repoverlay remove {overlay_name}' first, or use --force."
-                        );
-                    }
-                }
+            if !options.reapply
+                && matches!(
+                    conflict_strategy,
+                    ConflictStrategy::Fail | ConflictStrategy::SkipConflicts
+                )
+            {
+                bail!(
+                    "Overlay '{overlay_name}' is already applied. \
+                     Run 'repoverlay remove {overlay_name}' first, or use --force."
+                );
             }
+            if options.dry_run {
+                println!("  Would replace existing overlay '{overlay_name}'");
+            } else if conflict_strategy == ConflictStrategy::Interactive {
+                confirm_overlay_replacement(&overlay_name)?;
+            }
+            existing_targets.retain(|_, owner| {
+                normalize_overlay_name(owner)
+                    .ok()
+                    .is_none_or(|name| name != overlay_name)
+            });
+            replacements.push(overlay_name);
         }
 
         // Check files in this overlay against existing overlay targets.
@@ -1138,6 +1153,19 @@ pub(crate) fn apply_multiple_overlays(
             println!("  - {}", resolved.path.display());
         }
         return Ok(());
+    }
+
+    for name in &replacements {
+        if options.reapply {
+            remove::remove_overlay_for_reapply(&target, name)?;
+        } else {
+            println!(
+                "  {} Removing existing overlay '{}'",
+                "Force:".yellow(),
+                name
+            );
+            remove_single_overlay(&target, &target.join(STATE_DIR).join(OVERLAYS_DIR), name)?;
+        }
     }
 
     // Phase 3: Apply each overlay, tracking for rollback
@@ -2823,7 +2851,10 @@ mod tests {
                     None,
                 )
                 .unwrap();
-                let state_path = target.join(STATE_DIR).join(OVERLAYS_DIR).join(format!("{name}.ccl"));
+                let state_path = target
+                    .join(STATE_DIR)
+                    .join(OVERLAYS_DIR)
+                    .join(format!("{name}.ccl"));
                 let state = fs::read(&state_path).unwrap();
                 let exclude = fs::read(target.join(".git/info/exclude")).unwrap();
 
@@ -2841,7 +2872,10 @@ mod tests {
 
                 assert_eq!(fs::read(&state_path).unwrap(), state);
                 assert_eq!(fs::read(target.join(".git/info/exclude")).unwrap(), exclude);
-                assert_eq!(fs::read_to_string(target.join("a.txt")).unwrap(), "original");
+                assert_eq!(
+                    fs::read_to_string(target.join("a.txt")).unwrap(),
+                    "original"
+                );
                 assert!(!target.join("b.txt").exists());
             }
         }
@@ -4174,15 +4208,27 @@ mod tests {
         fn run_with_input(test: &str, input: &str, accepted: bool) {
             let mut child = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", test, "--nocapture"])
-                .env("REPOVERLAY_TEST_INTERACTIVE", if accepted { "yes" } else { "no" })
+                .env(
+                    "REPOVERLAY_TEST_INTERACTIVE",
+                    if accepted { "yes" } else { "no" },
+                )
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
             let output = child.wait_with_output().unwrap();
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
             assert!(String::from_utf8_lossy(&output.stderr).contains("Replace"));
         }
 
@@ -4353,7 +4399,11 @@ mod tests {
         fn interactive_reapplies_same_name_overlay() {
             let Ok(answer) = std::env::var("REPOVERLAY_TEST_INTERACTIVE") else {
                 for (input, accepted) in [("y\n", true), ("n\n", false)] {
-                    run_with_input("tests::interactive_apply_tests::interactive_reapplies_same_name_overlay", input, accepted);
+                    run_with_input(
+                        "tests::interactive_apply_tests::interactive_reapplies_same_name_overlay",
+                        input,
+                        accepted,
+                    );
                 }
                 return;
             };
@@ -4416,7 +4466,11 @@ mod tests {
         fn interactive_batch_reapplies_same_name_overlay() {
             let Ok(answer) = std::env::var("REPOVERLAY_TEST_INTERACTIVE") else {
                 for (input, accepted) in [("y\ny\n", true), ("y\nn\n", false)] {
-                    run_with_input("tests::interactive_apply_tests::interactive_batch_reapplies_same_name_overlay", input, accepted);
+                    run_with_input(
+                        "tests::interactive_apply_tests::interactive_batch_reapplies_same_name_overlay",
+                        input,
+                        accepted,
+                    );
                 }
                 return;
             };
@@ -4448,15 +4502,24 @@ mod tests {
             .unwrap();
 
             let other = create_test_overlay(&[("b.txt", "first")]);
-            fs::write(other.path().join(CONFIG_FILE), "overlay =\n  name = other\n").unwrap();
+            fs::write(
+                other.path().join(CONFIG_FILE),
+                "overlay =\n  name = other\n",
+            )
+            .unwrap();
             let other_resolved = ResolvedSource {
                 path: other.path().to_path_buf(),
                 source_info: OverlaySource::local(other.path().to_path_buf()),
             };
-            apply_resolved_overlay(&other_resolved, repo.path(), &ApplyOptions {
-                force_copy: true,
-                ..ApplyOptions::default()
-            }).unwrap();
+            apply_resolved_overlay(
+                &other_resolved,
+                repo.path(),
+                &ApplyOptions {
+                    force_copy: true,
+                    ..ApplyOptions::default()
+                },
+            )
+            .unwrap();
 
             let overlay2 = create_test_overlay(&[("a.txt", "second")]);
             fs::write(
@@ -4488,7 +4551,10 @@ mod tests {
             } else {
                 assert!(result.is_err());
                 assert_eq!(content, "first");
-                assert_eq!(fs::read_to_string(repo.path().join("b.txt")).unwrap(), "first");
+                assert_eq!(
+                    fs::read_to_string(repo.path().join("b.txt")).unwrap(),
+                    "first"
+                );
                 assert_eq!(list_applied_overlays(repo.path()).unwrap().len(), 2);
             }
         }
