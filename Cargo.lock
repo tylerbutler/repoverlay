@@ -1536,6 +1536,7 @@ dependencies = [
  "predicates",
  "process-wrap",
  "ratatui",
+ "same-file",
  "serde",
  "serde-saphyr",
  "serde_json",

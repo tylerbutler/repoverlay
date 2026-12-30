@@ -7427,6 +7427,40 @@ fn create_yes_falls_back_to_tracked_config() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn create_force_preserves_already_applied_file() {
+    let ctx = TestContext::new();
+    let output = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    ctx.create_repo_file(".envrc", "original content\n");
+
+    let create = |force: bool| {
+        let mut cmd = cargo_bin_cmd!("repoverlay");
+        cmd.env("XDG_DATA_HOME", data.path())
+            .args(["create", "force-overlay", "--source"])
+            .arg(ctx.repo_path())
+            .arg("--output")
+            .arg(output.path())
+            .args(["--include", ".envrc", "--yes"]);
+        if force {
+            cmd.arg("--force");
+        }
+        cmd.assert().success();
+    };
+
+    create(false);
+    assert!(ctx.is_symlink(".envrc"));
+    ctx.create_repo_file(".envrc", "updated content\n");
+    create(true);
+
+    assert_eq!(ctx.read_file(".envrc"), "updated content\n");
+    assert_eq!(
+        fs::read_to_string(output.path().join("force-overlay/.envrc")).unwrap(),
+        "updated content\n"
+    );
+}
+
 // ──────────────────────────────────────────────
 // Multi-target mappings
 // ──────────────────────────────────────────────
