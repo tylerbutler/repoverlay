@@ -1455,97 +1455,79 @@ fn is_reserved_marker_line(line: &str) -> bool {
         && (trimmed.ends_with(":begin -->") || trimmed.ends_with(":end -->"))
 }
 
-/// Reuse the first line ending in the file, falling back to LF for new files.
-fn join_lines(lines: &[String], content: &str) -> String {
-    if lines.is_empty() {
-        return String::new();
+/// Locate the complete block, including its final line ending if present.
+/// Count bytes in the original text so mixed line endings elsewhere survive.
+fn managed_region_range(content: &str, begin: &str, end: &str) -> Option<std::ops::Range<usize>> {
+    let mut start = None;
+    let mut offset = 0;
+    for line in content.split_inclusive('\n') {
+        let text = line.trim_end_matches(['\r', '\n']);
+        if let Some(start) = start {
+            if text == end {
+                return Some(start..offset + line.len());
+            }
+        } else if text == begin {
+            start = Some(offset);
+        }
+        offset += line.len();
     }
+    None
+}
+
+/// Insert or replace a managed region, using the file's first line ending
+/// for new lines only.
+fn upsert_managed_region(content: &str, marker_id: &str, body: &str) -> String {
+    let (begin, end) = region_markers(marker_id);
     let ending = match content.split_once('\n') {
         Some((first, _)) if first.ends_with('\r') => "\r\n",
         _ => "\n",
     };
-    let mut out = lines.join(ending);
-    out.push_str(ending);
-    out
-}
-
-/// Collapse consecutive blank lines and trim leading/trailing blank lines.
-fn tidy_blank_lines(lines: Vec<String>) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for line in lines {
-        let blank = line.trim().is_empty();
-        if blank && out.last().is_none_or(|last| last.trim().is_empty()) {
-            continue;
-        }
-        out.push(line);
+    let mut block = format!("{begin}{ending}");
+    for line in body.lines() {
+        block.push_str(line);
+        block.push_str(ending);
     }
-    while out.last().is_some_and(|last| last.trim().is_empty()) {
-        out.pop();
-    }
-    out
-}
+    block.push_str(&end);
+    block.push_str(ending);
 
-/// Insert or replace the managed region for `marker_id` in `content`.
-///
-/// If a region for this id already exists it is replaced in place; otherwise the
-/// block is appended after a blank separator, preserving all existing content.
-fn upsert_managed_region(content: &str, marker_id: &str, body: &str) -> String {
-    let (begin, end) = region_markers(marker_id);
-    let block = if body.is_empty() {
-        format!("{begin}\n{end}")
+    let mut out = content.to_owned();
+    if let Some(range) = managed_region_range(content, &begin, &end) {
+        out.replace_range(range, &block);
     } else {
-        format!("{begin}\n{body}\n{end}")
-    };
-    let lines: Vec<&str> = content.lines().collect();
-    let begin_idx = lines.iter().position(|line| *line == begin);
-    let end_idx = begin_idx.and_then(|b| {
-        lines[b + 1..]
-            .iter()
-            .position(|line| *line == end)
-            .map(|i| i + b + 1)
-    });
-
-    if let (Some(begin_idx), Some(end_idx)) = (begin_idx, end_idx) {
-        let mut out: Vec<String> = lines[..begin_idx]
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
-        out.extend(block.lines().map(str::to_string));
-        out.extend(lines[end_idx + 1..].iter().map(|s| (*s).to_string()));
-        return join_lines(&out, content);
+        if !content.is_empty() {
+            if !content.ends_with('\n') {
+                out.push_str(ending);
+            }
+            // Give the block its own separator, even if the user's text
+            // already ends in blank lines. Removal takes just this one.
+            out.push_str(ending);
+        }
+        out.push_str(&block);
     }
-
-    let mut out: Vec<String> = lines.iter().map(|s| (*s).to_string()).collect();
-    if out.last().is_some_and(|last| !last.trim().is_empty()) {
-        out.push(String::new());
-    }
-    out.extend(block.lines().map(str::to_string));
-    join_lines(&out, content)
+    out
 }
 
-/// Remove the managed region for `marker_id` from `content`, tidying the blank
-/// lines left behind. Other content (user text, other profiles' regions) is kept.
+/// Remove only this block and its blank separator.
 fn strip_managed_region(content: &str, marker_id: &str) -> String {
     let (begin, end) = region_markers(marker_id);
-    let lines: Vec<&str> = content.lines().collect();
-    let begin_idx = lines.iter().position(|line| *line == begin);
-    let end_idx = begin_idx.and_then(|b| {
-        lines[b + 1..]
-            .iter()
-            .position(|line| *line == end)
-            .map(|i| i + b + 1)
-    });
-
-    if let (Some(begin_idx), Some(end_idx)) = (begin_idx, end_idx) {
-        let mut out: Vec<String> = lines[..begin_idx]
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
-        out.extend(lines[end_idx + 1..].iter().map(|s| (*s).to_string()));
-        return join_lines(&tidy_blank_lines(out), content);
+    let mut out = content.to_owned();
+    if let Some(mut range) = managed_region_range(content, &begin, &end) {
+        if let Some(separator @ ("\n" | "\r\n")) =
+            content[..range.start].split_inclusive('\n').next_back()
+        {
+            range.start -= separator.len();
+        } else if range.start == 0 {
+            // A following profile no longer needs its separator at the top of the file.
+            let mut rest = content[range.end..].split_inclusive('\n');
+            if let Some(separator @ ("\n" | "\r\n")) = rest.next()
+                && rest.next().is_some_and(is_reserved_marker_line)
+            {
+                range.end += separator.len();
+            }
+        }
+        out.replace_range(range, "");
     }
-
-    content.to_owned()
+    out
 }
 
 /// Split a JSON pointer into its unescaped tokens.
@@ -2640,6 +2622,52 @@ mod tests {
             strip_managed_region(&input, "rust-dev"),
             "Notes\r\nFooter\r\n"
         );
+    }
+
+    #[test]
+    fn managed_region_keeps_mixed_endings_and_user_blank_lines() {
+        for notes in [
+            "A\r\nB\n\n\nC\n",
+            "A\nB\r\n\r\n\r\nC\r\n",
+            "A\r\n\r\n",
+            "α\nβ\r\n",
+        ] {
+            let initial = upsert_managed_region(notes, "alpha", "Old");
+            assert!(initial.starts_with(notes));
+
+            let footer = "Footer\r\nMore\nEnd";
+            let updated = upsert_managed_region(&format!("{initial}{footer}"), "alpha", "New");
+            assert!(updated.starts_with(notes));
+            assert!(updated.ends_with(footer));
+            assert_eq!(
+                strip_managed_region(&updated, "alpha"),
+                format!("{notes}{footer}")
+            );
+        }
+    }
+
+    #[test]
+    fn managed_regions_can_be_removed_independently_in_crlf_files() {
+        let notes = "First\r\nSecond\r\n";
+        let alpha = upsert_managed_region(notes, "alpha", "A");
+        let both = upsert_managed_region(&alpha, "beta", "B");
+        let beta = upsert_managed_region(notes, "beta", "B");
+        assert_eq!(strip_managed_region(&both, "beta"), alpha);
+        assert_eq!(strip_managed_region(&both, "alpha"), beta);
+        assert_eq!(strip_managed_region(&beta, "beta"), notes);
+        assert_eq!(strip_managed_region(&alpha, "alpha"), notes);
+    }
+
+    #[test]
+    fn removing_the_first_profile_does_not_leave_a_leading_separator() {
+        let first = upsert_managed_region("", "alpha", "A");
+        let both = upsert_managed_region(&first, "beta", "B");
+        assert_eq!(
+            strip_managed_region(&both, "alpha"),
+            upsert_managed_region("", "beta", "B")
+        );
+        let footer = format!("{first}\nUser notes\n");
+        assert_eq!(strip_managed_region(&footer, "alpha"), "\nUser notes\n");
     }
 
     #[test]
