@@ -1378,7 +1378,7 @@ fn restore_managed_region(
     };
 
     let stripped = strip_managed_region(&current, name);
-    if stripped.trim().is_empty() && !file.existed {
+    if stripped.is_empty() && !file.existed {
         fs::remove_file(&file.target)
             .with_context(|| format!("Failed to remove {}", file.target.display()))?;
     } else {
@@ -2668,6 +2668,25 @@ mod tests {
         );
         let footer = format!("{first}\nUser notes\n");
         assert_eq!(strip_managed_region(&footer, "alpha"), "\nUser notes\n");
+    }
+
+    #[test]
+    fn removing_a_profile_keeps_blank_lines_added_after_its_block() {
+        let repo = tempfile::TempDir::new().unwrap();
+        let target = repo.path().join("CLAUDE.md");
+        let file = ProfileFileEntry {
+            source: target.clone(),
+            target: target.clone(),
+            action: "managed-region".to_string(),
+            backup: None,
+            existed: false,
+        };
+        let block = upsert_managed_region("", "alpha", "A");
+        let footer = "\r\n\t \n";
+        fs::write(&target, format!("{block}{footer}")).unwrap();
+
+        restore_managed_region("alpha", AgentHarness::Claude, repo.path(), &file).unwrap();
+        assert_eq!(fs::read_to_string(target).unwrap(), footer);
     }
 
     #[test]
