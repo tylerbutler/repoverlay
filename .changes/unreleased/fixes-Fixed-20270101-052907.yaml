@@ -1,0 +1,6 @@
+component: fixes
+kind: Fixed
+body: |-
+    `profile apply` and `profile remove` stop when an instruction block has missing or duplicate markers.
+    Repair the markers in the named file and retry. A failed removal keeps the profile and its backups intact.
+time: 2027-01-01T05:29:07Z
