@@ -117,6 +117,12 @@ pub(crate) fn remove_overlay_section(content: &str, name: &str) -> String {
     let end_marker = exclude_marker_end(name);
 
     let mut result = String::new();
+    let mut keep = |text: &str| {
+        result.extend(
+            text.split_inclusive('\n')
+                .filter(|line| line.trim() != end_marker),
+        );
+    };
     let mut rest = content;
     loop {
         let block = find_block(rest, &start_marker, &end_marker, |line| {
@@ -135,10 +141,10 @@ pub(crate) fn remove_overlay_section(content: &str, name: &str) -> String {
                 opening
             }
         };
-        result.push_str(&rest[..range.start]);
+        keep(&rest[..range.start]);
         rest = &rest[range.end..];
     }
-    result.push_str(rest);
+    keep(rest);
 
     // Remove trailing newlines
     while result.ends_with("\n\n") {
@@ -769,7 +775,16 @@ mod tests {
         fn remove_overlay_section_with_nested_markers() {
             let inner = "# repoverlay:inner start\n.envrc\n# repoverlay:inner end\n";
             let content = format!("# repoverlay:outer start\n{inner}# repoverlay:outer end\n");
-            assert!(remove_overlay_section(&content, "outer").contains(inner));
+            assert_eq!(remove_overlay_section(&content, "outer"), inner);
+        }
+
+        #[test]
+        fn drops_stray_end_markers_but_keeps_user_lines() {
+            let content = "keep\r\n# repoverlay:a end\r\n# repoverlay:b end\r\nlast";
+            assert_eq!(
+                remove_overlay_section(content, "a"),
+                "keep\r\n# repoverlay:b end\r\nlast"
+            );
         }
 
         #[test]

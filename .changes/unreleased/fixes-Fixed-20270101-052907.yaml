@@ -1,6 +1,7 @@
 component: fixes
 kind: Fixed
 body: |-
-    `profile apply` and `profile remove` stop when an instruction block has missing or duplicate markers.
-    Repair the markers in the named file and retry. A failed removal keeps the profile and its backups intact.
+    Profile commands stop if instruction markers are missing, duplicated, or padded with whitespace.
+    Bulk removal checks all selected profiles before removing any. Repair the named file and retry.
+    If session cleanup fails, the error lists each profile still applied and how to remove it.
 time: 2027-01-01T05:29:07Z

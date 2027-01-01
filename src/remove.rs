@@ -62,9 +62,17 @@ pub(crate) fn remove_selected(
         return Ok(());
     }
 
-    // Check every lock before removing overlays another active profile may use.
+    // A later profile must not block removal after earlier ones are gone.
     for profile in &profiles {
         crate::profile_plan::check_profile_removal_lock(&profile.name, profile.harness, target)?;
+    }
+    for profile in &profiles {
+        crate::profile_plan::check_profile_removal_markers(
+            &profile.name,
+            profile.harness,
+            target,
+            &profile.files,
+        )?;
     }
     check_overlay_removal(
         target,

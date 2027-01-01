@@ -2,5 +2,5 @@ component: fixes
 kind: Fixed
 body: |-
     Applying or removing an overlay preserves the entries after a missing end marker in `.git/info/exclude`.
-    You get a warning and only the unmatched start marker is removed. Check for leftover patterns if a file is still ignored.
+    Unmatched start markers trigger a warning. Stray end markers for the same overlay are also removed.
 time: 2027-01-01T05:22:00Z

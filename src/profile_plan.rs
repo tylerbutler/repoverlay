@@ -762,16 +762,25 @@ fn restore_profile_files(
     Ok(())
 }
 
-fn remove_profile_inner(name: &str, harness: AgentHarness, target: &Path) -> Result<()> {
-    let state = crate::profile::load_profile_state(target, name, harness)?;
-    // Restoration consumes backups. Check every instruction file before
-    // restoring any other file, so a damaged region can be fixed and retried.
-    for file in &state.files {
+/// Check instruction files before restoring any files or consuming backups.
+pub(crate) fn check_profile_removal_markers(
+    name: &str,
+    harness: AgentHarness,
+    target: &Path,
+    files: &[ProfileFileEntry],
+) -> Result<()> {
+    for file in files {
         if file.action == "managed-region" {
             ensure_removable_managed_region(harness, target, file)?;
             read_managed_file(&file.target, name)?;
         }
     }
+    Ok(())
+}
+
+fn remove_profile_inner(name: &str, harness: AgentHarness, target: &Path) -> Result<()> {
+    let state = crate::profile::load_profile_state(target, name, harness)?;
+    check_profile_removal_markers(name, harness, target, &state.files)?;
     restore_profile_files(name, harness, target, &state.files)?;
     for overlay in &state.overlays {
         let overlay_state_path = target
@@ -1357,17 +1366,23 @@ fn read_managed_file(target: &Path, marker_id: &str) -> Result<Option<String>> {
         }
     };
     let (begin, end) = region_markers(marker_id);
+    // A padded marker could be inside a code example. Refuse to edit it
+    // rather than guessing which lines are safe to remove.
+    let is_marker = |line: &str| {
+        let line = line.trim();
+        line == begin || line == end
+    };
     let valid = match managed_region(&content, &begin, &end) {
-        Block::Absent => !content.lines().any(|line| line == end),
+        Block::Absent => !content.lines().any(is_marker),
         Block::Unclosed(_) => false,
         Block::Complete(range) => !content[..range.start]
             .lines()
             .chain(content[range.end..].lines())
-            .any(|line| line == begin || line == end),
+            .any(is_marker),
     };
     if !valid {
         bail!(
-            "Cannot edit profile '{marker_id}' in {}: repair missing or duplicate managed region markers first",
+            "Cannot edit profile '{marker_id}' in {}: repair missing or duplicate managed region markers or remove surrounding whitespace first",
             target.display()
         );
     }
@@ -2775,6 +2790,20 @@ mod tests {
         let restored: Value = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
         assert_eq!(restored["mcpServers"]["demo"]["command"], "user");
         assert!(!state.exists());
+    }
+
+    #[test]
+    fn padded_markers_are_not_mistaken_for_an_absent_block() {
+        let repo = tempfile::TempDir::new().unwrap();
+        let target = repo.path().join("AGENTS.md");
+        let (begin, end) = region_markers("docs");
+        for content in [
+            format!("  {begin}\r\nUser notes\r\n{end}  \r\n"),
+            format!("{begin}\nText\n{end}\n  {end}\n"),
+        ] {
+            fs::write(&target, &content).unwrap();
+            assert!(read_managed_file(&target, "docs").is_err());
+        }
     }
 
     #[test]
