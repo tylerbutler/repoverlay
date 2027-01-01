@@ -1,4 +1,6 @@
 component: apply
 kind: Fixed
-body: Prevent --force from overwriting files managed by another overlay when paths overlap.
+body: |-
+    `apply --force` no longer overwrites another overlay's files when one overlay manages a directory and the other manages something inside it.
+    `apply` now reports these overlaps as conflicts, as it already did when both overlays managed the same path. Remove the other overlay first, or use `--skip-conflicts` to leave its files in place.
 time: 2026-12-30T03:33:50.042663857Z
