@@ -5850,6 +5850,43 @@ fn edit_paths_accept_absolute_paths_inside_target() {
 }
 
 #[test]
+fn edit_paths_accept_leading_current_directory() {
+    let ctx = TestContext::new().with_overlay(&envrc_overlay());
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", ctx.overlay_source(), "--name", "test-overlay"])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .assert()
+        .success();
+
+    ctx.create_repo_file("sub/notes.txt", "my notes");
+    cargo_bin_cmd!("repoverlay")
+        .args(["edit", "add", "test-overlay", "./sub/notes.txt"])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .assert()
+        .success();
+
+    assert_eq!(ctx.read_file("sub/notes.txt"), "my notes");
+    assert_eq!(
+        fs::read_to_string(ctx.overlay_path().join("sub/notes.txt")).unwrap(),
+        "my notes"
+    );
+    // The exclude entry must not keep the `./`, which Git would never match.
+    assert!(
+        ctx.git_exclude_content()
+            .lines()
+            .any(|line| line == "sub/notes.txt")
+    );
+
+    cargo_bin_cmd!("repoverlay")
+        .args(["edit", "remove", "test-overlay", "./sub/notes.txt"])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .assert()
+        .success();
+    assert!(!ctx.file_exists("sub/notes.txt"));
+    assert!(ctx.file_exists(".envrc"));
+}
+
+#[test]
 fn edit_paths_reject_unsafe_arguments_before_mutation() {
     let ctx = TestContext::new().with_overlay(&envrc_overlay());
     cargo_bin_cmd!("repoverlay")
@@ -5868,6 +5905,7 @@ fn edit_paths_reject_unsafe_arguments_before_mutation() {
         "../{}/outside.txt",
         outside.path().file_name().unwrap().to_str().unwrap()
     );
+    let dotted_traversal = format!("./{traversal}");
     let absolute_traversal = ctx.repo_path().join(&traversal);
     let state_path = ctx
         .repo_path()
@@ -5877,7 +5915,9 @@ fn edit_paths_reject_unsafe_arguments_before_mutation() {
 
     for invalid in [
         traversal.as_str(),
-        "./safe.txt",
+        "./safe.txt", // the same file as `safe.txt`
+        "./",
+        dotted_traversal.as_str(),
         outside_file.to_str().unwrap(),
         absolute_traversal.to_str().unwrap(),
     ] {
@@ -5901,7 +5941,9 @@ fn edit_paths_reject_unsafe_arguments_before_mutation() {
 
     for invalid in [
         traversal.as_str(),
-        "./.envrc",
+        "./.envrc", // the same file as `.envrc`
+        "./",
+        dotted_traversal.as_str(),
         outside_file.to_str().unwrap(),
         absolute_traversal.to_str().unwrap(),
     ] {
