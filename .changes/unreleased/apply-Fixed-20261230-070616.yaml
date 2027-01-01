@@ -1,0 +1,4 @@
+component: apply
+kind: Fixed
+body: Keep existing overlays intact during batch dry runs and ask before interactive replacements.
+time: 2026-12-30T07:06:16.934626581Z
