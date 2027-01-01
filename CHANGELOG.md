@@ -301,7 +301,11 @@ Use `repoverlay move --to source:<name>` to move an overlay into a configured ov
 
 A source file can now map to multiple target paths using duplicate keys in the `mappings` section:
 
-``` mappings =   .editorconfig = .editorconfig   .editorconfig = packages/frontend/.editorconfig ```
+```
+mappings =
+  .editorconfig = .editorconfig
+  .editorconfig = packages/frontend/.editorconfig
+```
 
 This copies the source file to every listed target. Single-value mappings continue to work as before. All targets are tracked in the overlay state file, so `remove` cleans up every copy.
 
@@ -664,7 +668,12 @@ Fixed error output formatting to use Display instead of Debug format. Added SIGP
 
 The `--add` and `--remove` flags used greedy `num_args = 1..` parsing, which consumed trailing arguments and required the overlay name to appear before any flags. This was confusing and the help text couldn't convey the constraint clearly. The `edit` command now uses proper subcommands:
 
-  repoverlay edit add my-overlay file1.txt file2.txt   repoverlay edit remove my-overlay oldfile.txt   repoverlay edit my-overlay  # interactive file selection   repoverlay edit             # select overlay then edit interactively
+```sh
+repoverlay edit add my-overlay file1.txt file2.txt
+repoverlay edit remove my-overlay oldfile.txt
+repoverlay edit my-overlay  # interactive file selection
+repoverlay edit             # select overlay then edit interactively
+```
 
 Running `edit` with no overlay name now presents an interactive overlay picker (auto-selects when only one overlay is applied). The old `--add`/`--remove`/`--interactive` flags still work but are hidden from help and print a deprecation warning.
 
