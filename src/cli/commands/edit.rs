@@ -46,7 +46,8 @@ fn normalize_edit_paths(
                         format!("Path '{}' must stay within the repository", file.display())
                     })?
             } else {
-                file.as_path()
+                // Shells often complete paths with a leading `./`.
+                file.strip_prefix(".").unwrap_or(file)
             };
             crate::path_safety::validate_repo_relative_path(relative).with_context(|| {
                 format!("Path '{}' must stay within the repository", file.display())

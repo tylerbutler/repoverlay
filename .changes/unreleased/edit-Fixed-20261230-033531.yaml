@@ -1,0 +1,6 @@
+component: edit
+kind: Fixed
+body: |-
+    `edit add` and `edit remove` now reject unsafe and duplicate paths before changing anything.
+    Paths outside the repository, paths that contain `..`, and paths given more than once are errors. `edit add` also rejects paths that pass through a symlinked directory.
+time: 2026-12-30T03:35:31.736973171Z

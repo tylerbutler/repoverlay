@@ -1,4 +1,6 @@
-kind: Fixed
 component: edit
-body: Stop `edit remove` from panicking when a path contains a backslash on Unix.
+kind: Fixed
+body: |-
+    `edit remove` no longer panics when a path contains a backslash on Unix.
+    `sub\f.txt` now matches the managed file `sub/f.txt`, unless a file with that exact name is also managed.
 time: 2026-12-30T06:00:00Z
