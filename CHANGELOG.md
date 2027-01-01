@@ -5,6 +5,57 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v0.19.1 - 2027-01-01
+
+
+### Fixes
+
+
+#### Fixed
+
+##### Applying or removing a profile no longer changes line endings or blank lines in the rest of an instruction file.
+
+Your own text in files such as `CLAUDE.md` stays as you wrote it, even if the file mixes CRLF and LF line endings.
+
+
+### Command: `apply`
+
+
+#### Fixed
+
+##### `apply --force` no longer overwrites another overlay's files when one overlay manages a directory and the other manages something inside it.
+
+`apply` now reports these overlaps as conflicts, as it already did when both overlays managed the same path. Remove the other overlay first, or use `--skip-conflicts` to leave its files in place.
+
+
+### Command: `create`
+
+
+#### Fixed
+
+##### `create --force` no longer empties files that are already linked to the overlay being recreated.
+
+This happened when you ran `create --output <dir> --force` again after applying the overlay from that directory.
+
+
+### Command: `edit`
+
+
+#### Fixed
+
+##### `edit add` no longer destroys a file when you give its absolute path.
+
+`edit add` and `edit remove` now accept absolute paths to files inside the repository, and relative paths that start with `./`.
+
+##### `edit add` and `edit remove` now reject unsafe and duplicate paths before changing anything.
+
+Paths outside the repository, paths that contain `..`, and paths given more than once are errors. `edit add` also rejects paths that pass through a symlinked directory.
+
+##### `edit remove` no longer panics when a path contains a backslash on Unix.
+
+`sub\f.txt` now matches the managed file `sub/f.txt`, unless a file with that exact name is also managed.
+
+
 ## v0.19.0 - 2026-12-30
 
 

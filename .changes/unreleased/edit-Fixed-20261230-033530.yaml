@@ -1,6 +1,0 @@
-component: edit
-kind: Fixed
-body: |-
-    `edit add` no longer destroys a file when you give its absolute path.
-    `edit add` and `edit remove` now accept absolute paths to files inside the repository, and relative paths that start with `./`.
-time: 2026-12-30T03:35:30.736973171Z
