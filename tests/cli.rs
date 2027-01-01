@@ -5549,6 +5549,85 @@ fn repoverlay_merge_env_var_enables_merge() {
 }
 
 #[test]
+fn cross_overlay_directory_overlap_preserves_managed_and_user_files() {
+    for strategy in ["--force", "--skip-conflicts"] {
+        for copy in [false, true] {
+            let ctx = TestContext::new();
+            let first = create_overlay_dir(&[(".claude/settings.json", "settings")]);
+            let second = create_overlay_dir(&[
+                (".claude/agent.md", "agent"),
+                ("other.txt", "other"),
+                ("repoverlay.ccl", "directories =\n  = .claude\n"),
+            ]);
+
+            let mut apply_first = cargo_bin_cmd!("repoverlay");
+            apply_first
+                .args(["apply", first.path().to_str().unwrap(), "--name", "first"])
+                .args(["--target", ctx.repo_path().to_str().unwrap()]);
+            if copy {
+                apply_first.arg("--copy");
+            }
+            apply_first.assert().success();
+            ctx.create_repo_file(".claude/user-notes.md", "notes");
+
+            let mut apply_second = cargo_bin_cmd!("repoverlay");
+            apply_second
+                .args(["apply", second.path().to_str().unwrap(), "--name", "second"])
+                .args(["--target", ctx.repo_path().to_str().unwrap(), strategy]);
+            if copy {
+                apply_second.arg("--copy");
+            }
+            if strategy == "--force" {
+                apply_second
+                    .assert()
+                    .failure()
+                    .stderr(predicate::str::contains("first"));
+            } else {
+                apply_second.assert().success();
+                assert_eq!(ctx.read_file("other.txt"), "other");
+                assert!(!ctx.file_exists(".claude/agent.md"));
+            }
+            assert_eq!(ctx.read_file(".claude/settings.json"), "settings");
+            assert_eq!(ctx.read_file(".claude/user-notes.md"), "notes");
+            cargo_bin_cmd!("repoverlay")
+                .args(["remove", "first", "--target"])
+                .arg(ctx.repo_path())
+                .assert()
+                .success();
+        }
+    }
+}
+
+#[test]
+fn cross_overlay_file_inside_managed_directory_is_not_merged_or_forced() {
+    let ctx = TestContext::new();
+    let first = create_overlay_dir(&[
+        (".claude/settings.json", r#"{"first": true}"#),
+        ("repoverlay.ccl", "directories =\n  = .claude\n"),
+    ]);
+    let second = create_overlay_dir(&[(".claude/settings.json", r#"{"second": true}"#)]);
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", first.path().to_str().unwrap(), "--name", "first"])
+        .args(["--target", ctx.repo_path().to_str().unwrap(), "--copy"])
+        .assert()
+        .success();
+
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", second.path().to_str().unwrap(), "--name", "second"])
+        .args([
+            "--target",
+            ctx.repo_path().to_str().unwrap(),
+            "--copy",
+            "--force",
+            "--merge",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("first"));
+    assert_eq!(ctx.read_file(".claude/settings.json"), r#"{"first": true}"#);
+}
+
+#[test]
 fn cross_overlay_json_conflict_without_merge_flag_fails() {
     let ctx = TestContext::new();
     let overlay1 = common::create_overlay_dir(&[(
@@ -5734,6 +5813,152 @@ fn edit_no_name_auto_selects_single_overlay() {
 // ──────────────────────────────────────────────
 // Edit --add success tests
 // ──────────────────────────────────────────────
+
+#[test]
+fn edit_paths_accept_absolute_paths_inside_target() {
+    let ctx = TestContext::new().with_overlay(&envrc_overlay());
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", ctx.overlay_source(), "--name", "test-overlay"])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .assert()
+        .success();
+
+    ctx.create_repo_file("notes.txt", "my notes");
+    let absolute = ctx.repo_path().join("notes.txt");
+    cargo_bin_cmd!("repoverlay")
+        .args(["edit", "add", "test-overlay"])
+        .arg(&absolute)
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .assert()
+        .success();
+
+    assert_eq!(ctx.read_file("notes.txt"), "my notes");
+    assert_eq!(
+        fs::read_to_string(ctx.overlay_path().join("notes.txt")).unwrap(),
+        "my notes"
+    );
+    assert!(
+        ctx.git_exclude_content()
+            .lines()
+            .any(|line| line == "notes.txt")
+    );
+
+    cargo_bin_cmd!("repoverlay")
+        .args(["edit", "remove", "test-overlay"])
+        .arg(&absolute)
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .assert()
+        .success();
+    assert!(!ctx.file_exists("notes.txt"));
+}
+
+#[test]
+fn edit_paths_reject_unsafe_arguments_before_mutation() {
+    let ctx = TestContext::new().with_overlay(&envrc_overlay());
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", ctx.overlay_source(), "--name", "test-overlay"])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .assert()
+        .success();
+
+    ctx.create_repo_file("safe.txt", "safe");
+    let outside = tempfile::Builder::new()
+        .tempdir_in(ctx.repo_path().parent().unwrap())
+        .unwrap();
+    let outside_file = outside.path().join("outside.txt");
+    fs::write(&outside_file, "outside").unwrap();
+    let traversal = format!(
+        "../{}/outside.txt",
+        outside.path().file_name().unwrap().to_str().unwrap()
+    );
+    let absolute_traversal = ctx.repo_path().join(&traversal);
+    let state_path = ctx
+        .repo_path()
+        .join(".repoverlay/overlays/test-overlay.ccl");
+    let state_before = fs::read(&state_path).unwrap();
+    let exclude_before = ctx.git_exclude_content();
+
+    for invalid in [
+        traversal.as_str(),
+        "./safe.txt",
+        outside_file.to_str().unwrap(),
+        absolute_traversal.to_str().unwrap(),
+    ] {
+        for dry_run in [false, true] {
+            let mut command = cargo_bin_cmd!("repoverlay");
+            command
+                .args(["edit", "add", "test-overlay", "safe.txt", invalid])
+                .args(["--target", ctx.repo_path().to_str().unwrap()]);
+            if dry_run {
+                command.arg("--dry-run");
+            }
+            command.assert().failure();
+            assert_eq!(ctx.read_file("safe.txt"), "safe");
+            assert!(!ctx.is_symlink("safe.txt"));
+            assert_eq!(fs::read_to_string(&outside_file).unwrap(), "outside");
+            assert_eq!(fs::read(&state_path).unwrap(), state_before);
+            assert_eq!(ctx.git_exclude_content(), exclude_before);
+            assert!(!ctx.overlay_path().join("safe.txt").exists());
+        }
+    }
+
+    for invalid in [
+        traversal.as_str(),
+        "./.envrc",
+        outside_file.to_str().unwrap(),
+        absolute_traversal.to_str().unwrap(),
+    ] {
+        cargo_bin_cmd!("repoverlay")
+            .args(["edit", "remove", "test-overlay", ".envrc", invalid])
+            .args(["--target", ctx.repo_path().to_str().unwrap()])
+            .assert()
+            .failure();
+        assert!(ctx.file_exists(".envrc"));
+        assert_eq!(fs::read(&state_path).unwrap(), state_before);
+        assert_eq!(ctx.git_exclude_content(), exclude_before);
+    }
+
+    cargo_bin_cmd!("repoverlay")
+        .args(["edit", "add", "test-overlay", "safe.txt"])
+        .arg(ctx.repo_path().join("safe.txt"))
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .assert()
+        .failure();
+    assert_eq!(ctx.read_file("safe.txt"), "safe");
+    assert!(!ctx.overlay_path().join("safe.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn edit_add_rejects_symlinked_parent_before_mutation() {
+    let ctx = TestContext::new().with_overlay(&envrc_overlay());
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", ctx.overlay_source(), "--name", "test-overlay"])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .assert()
+        .success();
+
+    ctx.create_repo_file("safe.txt", "safe");
+    let outside = tempfile::TempDir::new().unwrap();
+    fs::write(outside.path().join("file.txt"), "outside").unwrap();
+    std::os::unix::fs::symlink(outside.path(), ctx.repo_path().join("link")).unwrap();
+    for dry_run in [false, true] {
+        let mut command = cargo_bin_cmd!("repoverlay");
+        command
+            .args(["edit", "add", "test-overlay", "safe.txt", "link/file.txt"])
+            .args(["--target", ctx.repo_path().to_str().unwrap()]);
+        if dry_run {
+            command.arg("--dry-run");
+        }
+        command.assert().failure();
+        assert_eq!(ctx.read_file("safe.txt"), "safe");
+        assert_eq!(
+            fs::read_to_string(outside.path().join("file.txt")).unwrap(),
+            "outside"
+        );
+        assert!(!ctx.overlay_path().join("safe.txt").exists());
+    }
+}
 
 #[test]
 fn edit_add_adds_file_to_overlay() {
@@ -7199,6 +7424,40 @@ fn create_yes_falls_back_to_tracked_config() {
     assert!(
         has_envrc && has_gitignore,
         "Both tracked config files should be in the output"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn create_force_preserves_already_applied_file() {
+    let ctx = TestContext::new();
+    let output = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    ctx.create_repo_file(".envrc", "original content\n");
+
+    let create = |force: bool| {
+        let mut cmd = cargo_bin_cmd!("repoverlay");
+        cmd.env("XDG_DATA_HOME", data.path())
+            .args(["create", "force-overlay", "--source"])
+            .arg(ctx.repo_path())
+            .arg("--output")
+            .arg(output.path())
+            .args(["--include", ".envrc", "--yes"]);
+        if force {
+            cmd.arg("--force");
+        }
+        cmd.assert().success();
+    };
+
+    create(false);
+    assert!(ctx.is_symlink(".envrc"));
+    ctx.create_repo_file(".envrc", "updated content\n");
+    create(true);
+
+    assert_eq!(ctx.read_file(".envrc"), "updated content\n");
+    assert_eq!(
+        fs::read_to_string(output.path().join("force-overlay/.envrc")).unwrap(),
+        "updated content\n"
     );
 }
 
@@ -9279,14 +9538,30 @@ fn edit_remove_prefers_exact_path_when_both_separators_are_managed() {
     }
 }
 
+#[test]
+fn edit_remove_rejects_exact_duplicates_without_removing_anything() {
+    let ctx = TestContext::new().with_overlay(&[("sub/f.txt", "x")]);
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", ctx.overlay_source()])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .args(["--name", "t"])
+        .assert()
+        .success();
+
+    cargo_bin_cmd!("repoverlay")
+        .args(["edit", "remove", "t", "sub/f.txt", "sub/f.txt"])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Path specified more than once"));
+
+    assert!(ctx.repo_path().join("sub/f.txt").exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn edit_remove_deduplicates_files_and_saves_state() {
-    let cases: [&[&str]; 3] = [
-        &["sub/f.txt", "sub/f.txt"],
-        &["sub/f.txt", r"sub\f.txt"],
-        &[r"sub\f.txt", "sub/f.txt"],
-    ];
+    let cases: [&[&str]; 2] = [&["sub/f.txt", r"sub\f.txt"], &[r"sub\f.txt", "sub/f.txt"]];
     for files in cases {
         let ctx = TestContext::new().with_overlay(&[("sub/f.txt", "x"), ("keep.txt", "keep")]);
         cargo_bin_cmd!("repoverlay")

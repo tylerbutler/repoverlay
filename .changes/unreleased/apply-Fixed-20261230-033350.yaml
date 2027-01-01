@@ -1,0 +1,4 @@
+component: apply
+kind: Fixed
+body: Prevent --force from overwriting files managed by another overlay when paths overlap.
+time: 2026-12-30T03:33:50.042663857Z

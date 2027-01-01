@@ -5,6 +5,40 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v0.19.0 - 2026-12-30
+
+
+### Miscellaneous
+
+
+#### Breaking
+
+##### Building repoverlay from source now requires Rust 1.96 or later.
+
+
+### Command: `edit`
+
+
+#### Security
+
+##### `edit remove` no longer deletes files outside the repository when a managed path contains `..` or passes through a symlinked directory.
+
+
+### Command: `move`
+
+
+#### Fixed
+
+##### `move --force` no longer deletes the overlay when the destination is its current location or contains it.
+
+##### `move --force` now keeps the existing destination if the overlay cannot be copied.
+
+
+#### Security
+
+##### `move` now rejects destination names containing path separators or `..`, and managed paths that leave the repository.
+
+
 ## v0.18.1 - 2026-10-19
 
 

@@ -1,0 +1,4 @@
+component: edit
+kind: Fixed
+body: Prevent data loss in edit add with absolute paths and reject unsafe edit paths.
+time: 2026-12-30T03:35:30.736973171Z

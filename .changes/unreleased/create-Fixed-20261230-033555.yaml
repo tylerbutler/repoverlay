@@ -1,0 +1,4 @@
+component: create
+kind: Fixed
+body: Preserve file contents when recreating an overlay whose files are already linked to the source.
+time: 2026-12-30T03:35:55.737976829Z

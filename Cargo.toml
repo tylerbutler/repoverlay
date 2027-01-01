@@ -1,6 +1,6 @@
 [package]
 name = "repoverlay"
-version = "0.18.1"
+version = "0.19.0"
 edition = "2024"
 rust-version = "1.96"
 authors = ["Tyler Butler <tyler@tylerbutler.com>"]
@@ -67,6 +67,7 @@ tempfile = "3.27.0"
 process-wrap = { version = "11.0.0", default-features = false, features = ["std", "process-group", "job-object"] }
 nix = { version = "0.32.0", features = ["process", "signal", "term"] }
 serde-saphyr = "3.2.0"
+same-file = "1.0.6"
 
 [build-dependencies]
 vergen = { version = "10.1.0", features = ["build"] }

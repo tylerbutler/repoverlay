@@ -1,4 +1,0 @@
-component: move
-kind: Fixed
-body: '`move --force` now keeps the existing destination if the overlay cannot be copied.'
-time: 2026-12-29T17:05:30.689755909-08:00

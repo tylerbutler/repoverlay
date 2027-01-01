@@ -1,4 +1,0 @@
-component: move
-kind: Security
-body: '`move` now rejects destination names containing path separators or `..`, and managed paths that leave the repository.'
-time: 2026-12-29T17:01:57.467498361-08:00
