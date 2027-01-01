@@ -1,0 +1,6 @@
+component: fixes
+kind: Fixed
+body: |-
+    Preserve line endings in profile instruction files
+    Editing a managed region preserves the line endings and blank lines in the surrounding text, even in files that mix CRLF and LF.
+time: 2026-12-29T04:22:01.043297-05:00

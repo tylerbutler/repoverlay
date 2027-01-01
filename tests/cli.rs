@@ -779,7 +779,8 @@ fn profile_apply_preserves_existing_claude_md_content() {
     let ctx = TestContext::new();
     let config_dir = tempfile::TempDir::new().unwrap();
     let claude_home = tempfile::TempDir::new().unwrap();
-    ctx.create_repo_file("CLAUDE.md", "# Project notes\n");
+    let original = "# Project notes\r\n\r\n\r\nKeep these lines.\r\n";
+    ctx.create_repo_file("CLAUDE.md", original);
     ctx.write_repo_config(
         r"
 profiles =
@@ -808,7 +809,7 @@ profiles =
 
     let claude_md = ctx.repo_path().join("CLAUDE.md");
     let contents = fs::read_to_string(&claude_md).unwrap();
-    assert!(contents.contains("# Project notes"));
+    assert!(contents.starts_with(original));
     assert!(contents.contains("Be concise."));
 
     cargo_bin_cmd!("repoverlay")
@@ -827,11 +828,7 @@ profiles =
         .assert()
         .success();
 
-    let contents = fs::read_to_string(&claude_md).unwrap();
-    assert!(
-        contents.contains("# Project notes") && !contents.contains("Be concise."),
-        "user content must survive removal while the region is stripped: {contents}"
-    );
+    assert_eq!(fs::read(&claude_md).unwrap(), original.as_bytes());
 }
 
 #[test]
