@@ -7,6 +7,7 @@ use std::path::Path;
 use crate::fs_util::atomic_write;
 use crate::git::resolve_git_exclude_path;
 use crate::github;
+use crate::managed_block::{Block, find_block};
 use crate::state::{
     MANAGED_SECTION_NAME, STATE_DIR, exclude_marker_end, exclude_marker_start,
     list_applied_overlays, load_overlay_state,
@@ -116,22 +117,28 @@ pub(crate) fn remove_overlay_section(content: &str, name: &str) -> String {
     let end_marker = exclude_marker_end(name);
 
     let mut result = String::new();
-    let mut in_section = false;
-
-    for line in content.lines() {
-        if line.trim() == start_marker {
-            in_section = true;
-            continue;
-        }
-        if line.trim() == end_marker {
-            in_section = false;
-            continue;
-        }
-        if !in_section {
-            result.push_str(line);
-            result.push('\n');
-        }
+    let mut rest = content;
+    loop {
+        let block = find_block(rest, &start_marker, &end_marker, |line| {
+            let line = line.trim();
+            (line.starts_with("# repoverlay:")
+                && (line.ends_with(" start") || line.ends_with(" end")))
+            .then_some(line)
+        });
+        let range = match block {
+            Block::Absent => break,
+            Block::Complete(range) => range,
+            Block::Unclosed(opening) => {
+                eprintln!(
+                    "Warning: unclosed section for '{name}' in git exclude. Removing only its start marker."
+                );
+                opening
+            }
+        };
+        result.push_str(&rest[..range.start]);
+        rest = &rest[range.end..];
     }
+    result.push_str(rest);
 
     // Remove trailing newlines
     while result.ends_with("\n\n") {
@@ -723,32 +730,46 @@ mod tests {
 
         #[test]
         fn remove_overlay_section_with_duplicate_start_markers() {
-            // Two start markers, only one end marker
-            let content =
-                "# repoverlay:test start\n# repoverlay:test start\n.envrc\n# repoverlay:test end\n";
-            let result = remove_overlay_section(content, "test");
-            // Should remove everything between first start and end
-            assert!(!result.contains(".envrc"));
+            let content = "# repoverlay:test start\nuser\n# repoverlay:test start\n.envrc\n# repoverlay:test end\n";
+            assert_eq!(remove_overlay_section(content, "test"), "user\n");
         }
 
         #[test]
         fn remove_overlay_section_with_unclosed_section() {
-            // Start marker but no end marker
-            let content = "before\n# repoverlay:test start\n.envrc\nafter\n";
-            let result = remove_overlay_section(content, "test");
-            // Content after start should be removed (no end marker means section continues)
-            assert!(result.contains("before"));
-            assert!(!result.contains(".envrc"));
-            assert!(!result.contains("after"));
+            let content = "before\r\n# repoverlay:test start\r\n.envrc\r\nafter";
+            assert_eq!(
+                remove_overlay_section(content, "test"),
+                "before\r\n.envrc\r\nafter"
+            );
+        }
+
+        #[test]
+        fn update_keeps_entries_after_a_missing_end_marker() {
+            let repo = create_test_repo();
+            let path = repo.path().join(".git/info/exclude");
+            let other = "# repoverlay:other start\nkeep.txt\n# repoverlay:other end\n";
+            fs::write(
+                &path,
+                format!("# repoverlay:test start\nold\nuser\n{other}"),
+            )
+            .unwrap();
+
+            update_git_exclude(repo.path(), "test", &["new".into()], true).unwrap();
+            let updated = fs::read_to_string(&path).unwrap();
+            assert!(updated.starts_with(&format!("old\nuser\n{other}")));
+            assert_eq!(updated.matches("# repoverlay:test start").count(), 1);
+
+            update_git_exclude(repo.path(), "test", &[], false).unwrap();
+            let removed = fs::read_to_string(path).unwrap();
+            assert!(removed.starts_with(&format!("old\nuser\n{other}")));
+            assert!(!removed.contains("# repoverlay:test start"));
         }
 
         #[test]
         fn remove_overlay_section_with_nested_markers() {
-            // Nested markers (shouldn't happen, but test robustness)
-            let content = "# repoverlay:outer start\n# repoverlay:inner start\n.envrc\n# repoverlay:inner end\n# repoverlay:outer end\n";
-            let result = remove_overlay_section(content, "outer");
-            assert!(!result.contains(".envrc"));
-            assert!(!result.contains("repoverlay:inner"));
+            let inner = "# repoverlay:inner start\n.envrc\n# repoverlay:inner end\n";
+            let content = format!("# repoverlay:outer start\n{inner}# repoverlay:outer end\n");
+            assert!(remove_overlay_section(&content, "outer").contains(inner));
         }
 
         #[test]
