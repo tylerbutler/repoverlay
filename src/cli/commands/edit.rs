@@ -318,13 +318,18 @@ pub(crate) fn remove_files_from_overlay(
 
     let mut state = load_overlay_state(&target, &normalized_name)?;
 
+    // Resolve each requested path to the state entry it matched, preferring an
+    // exact match over normalized separators. Remove each stored target only once.
+    let mut matched: Vec<PathBuf> = Vec::with_capacity(files.len());
     for file in &files {
         let file_normalized = file.to_string_lossy().replace('\\', "/");
-        if !state
-            .file_entries()
-            .iter()
-            .any(|e| e.target.to_string_lossy().replace('\\', "/") == file_normalized)
-        {
+        let entries = state.file_entries();
+        let entry = entries.iter().find(|e| e.target == *file).or_else(|| {
+            entries
+                .iter()
+                .find(|e| e.target.to_string_lossy().replace('\\', "/") == file_normalized)
+        });
+        let Some(entry) = entry else {
             let managed: Vec<String> = state
                 .file_entries()
                 .iter()
@@ -337,8 +342,12 @@ pub(crate) fn remove_files_from_overlay(
                 normalized_name,
                 managed.join(", ")
             );
+        };
+        if !matched.contains(&entry.target) {
+            matched.push(entry.target.clone());
         }
     }
+    let files = matched;
 
     // State files can be edited and directories swapped for symlinks, so check
     // every path stays inside the repository before deleting any of them.
@@ -367,14 +376,20 @@ pub(crate) fn remove_files_from_overlay(
     for file in &files {
         let file_path = target.join(file);
 
-        // Capture entry type before removing from state — validation above
-        // guarantees the entry exists, so expect() is safe here.
-        let entry_type = state
+        // Capture entry type before removing from state. `files` holds the
+        // stored targets resolved during validation above.
+        let Some(entry_type) = state
             .file_entries()
             .iter()
             .find(|e| e.target == *file)
-            .expect("validated file must exist in state")
-            .entry_type;
+            .map(|e| e.entry_type)
+        else {
+            bail!(
+                "File '{}' is no longer managed by overlay '{}'.",
+                file.display(),
+                normalized_name
+            );
+        };
 
         if file_path.exists() || file_path.is_symlink() {
             if entry_type == EntryType::Directory {

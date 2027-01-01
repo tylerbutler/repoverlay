@@ -9480,3 +9480,118 @@ fn move_rejects_symlinked_parent_without_changing_anything() {
     assert!(ctx.overlay_path().join("sub/f.txt").exists());
     assert!(!base.path().join("t").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn edit_remove_with_backslash_path_does_not_panic() {
+    // Regression test for #515: validation compares paths with '\\' normalized
+    // to '/', but the removal step looked the raw path up again and panicked.
+    let ctx = TestContext::new().with_overlay(&[("sub/f.txt", "x")]);
+
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", ctx.overlay_source()])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .args(["--name", "t"])
+        .assert()
+        .success();
+    assert!(ctx.is_symlink("sub/f.txt"));
+
+    cargo_bin_cmd!("repoverlay")
+        .args(["edit", "remove", "t", r"sub\f.txt"])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("panicked").not());
+
+    // The matched entry (sub/f.txt) is removed from the overlay.
+    assert!(
+        ctx.repo_path()
+            .join("sub/f.txt")
+            .symlink_metadata()
+            .is_err()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn edit_remove_prefers_exact_path_when_both_separators_are_managed() {
+    for (remove, keep) in [("sub/f.txt", r"sub\f.txt"), (r"sub\f.txt", "sub/f.txt")] {
+        let ctx =
+            TestContext::new().with_overlay(&[("sub/f.txt", "slash"), (r"sub\f.txt", "backslash")]);
+        cargo_bin_cmd!("repoverlay")
+            .args(["apply", ctx.overlay_source()])
+            .args(["--target", ctx.repo_path().to_str().unwrap()])
+            .args(["--name", "t"])
+            .assert()
+            .success();
+        assert!(ctx.is_symlink(remove));
+        assert!(ctx.is_symlink(keep));
+
+        cargo_bin_cmd!("repoverlay")
+            .args(["edit", "remove", "t", remove])
+            .args(["--target", ctx.repo_path().to_str().unwrap()])
+            .assert()
+            .success();
+
+        assert!(ctx.repo_path().join(remove).symlink_metadata().is_err());
+        assert!(ctx.is_symlink(keep));
+    }
+}
+
+#[test]
+fn edit_remove_rejects_exact_duplicates_without_removing_anything() {
+    let ctx = TestContext::new().with_overlay(&[("sub/f.txt", "x")]);
+    cargo_bin_cmd!("repoverlay")
+        .args(["apply", ctx.overlay_source()])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .args(["--name", "t"])
+        .assert()
+        .success();
+
+    cargo_bin_cmd!("repoverlay")
+        .args(["edit", "remove", "t", "sub/f.txt", "sub/f.txt"])
+        .args(["--target", ctx.repo_path().to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Path specified more than once"));
+
+    assert!(ctx.repo_path().join("sub/f.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn edit_remove_deduplicates_files_and_saves_state() {
+    let cases: [&[&str]; 2] = [&["sub/f.txt", r"sub\f.txt"], &[r"sub\f.txt", "sub/f.txt"]];
+    for files in cases {
+        let ctx = TestContext::new().with_overlay(&[("sub/f.txt", "x"), ("keep.txt", "keep")]);
+        cargo_bin_cmd!("repoverlay")
+            .args(["apply", ctx.overlay_source()])
+            .args(["--target", ctx.repo_path().to_str().unwrap()])
+            .args(["--name", "t"])
+            .assert()
+            .success();
+
+        cargo_bin_cmd!("repoverlay")
+            .args(["edit", "remove", "t"])
+            .args(files)
+            .args(["--target", ctx.repo_path().to_str().unwrap()])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Removed 1 file(s)"));
+
+        assert!(
+            ctx.repo_path()
+                .join("sub/f.txt")
+                .symlink_metadata()
+                .is_err()
+        );
+        assert!(ctx.is_symlink("keep.txt"));
+
+        cargo_bin_cmd!("repoverlay")
+            .args(["edit", "remove", "t", "sub/f.txt"])
+            .args(["--target", ctx.repo_path().to_str().unwrap()])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("is not managed by overlay"));
+    }
+}

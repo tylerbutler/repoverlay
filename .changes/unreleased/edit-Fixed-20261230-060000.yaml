@@ -1,0 +1,4 @@
+kind: Fixed
+component: edit
+body: Stop `edit remove` from panicking when a path contains a backslash on Unix.
+time: 2026-12-30T06:00:00Z
