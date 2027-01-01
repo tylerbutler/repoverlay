@@ -37,7 +37,7 @@ repoverlay is a CLI tool that overlays config files into git repositories withou
 - **Error handling**: `anyhow::Result` for application errors, `thiserror` for typed errors.
 - **Security**: Path components (org, repo, overlay names) are validated against traversal attacks. Repository URLs must use `https://`, `ssh://`, or `git@` schemes. Use `--` separator before positional args in git commands to prevent flag injection.
 - **Tests**: Use `tempfile::TempDir` for temporary git repos. Test helpers in `src/testutil.rs` (`create_test_repo()`, `create_test_overlay()`). CLI integration tests in `tests/cli.rs` use `assert_cmd`.
-- **Changelogs**: Created via `changie new` (or `just change`). Entries go in `.changes/unreleased/`.
+- **Changelogs**: Created via `changie new` (or `just change`). Entries go in `.changes/unreleased/`. Follow "Writing a change fragment" in `DEV.md`.
 - **Conventional commits**: Used for automated version bumps (`fix:` = patch, `feat:` = minor, `feat!:` = major).
 - **rustfmt**: 100 char max width, 4-space tabs, 2024 edition.
 

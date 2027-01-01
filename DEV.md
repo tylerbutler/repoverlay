@@ -167,6 +167,29 @@ Before merging a release PR, ensure:
    - Release/version files are bumped consistently, including `Cargo.toml` and `Cargo.lock`.
    - Changelog entries are complete, user-facing, and grouped under the right kind/component.
 
+### Writing a change fragment
+
+Write for someone who uses repoverlay but hasn't read the code. Add one fragment for each change a user would notice, not one per commit. `just change` prompts for a component, kind and body, and saves the fragment in `.changes/unreleased/`:
+
+```yaml
+component: edit
+kind: Fixed
+body: |-
+    `edit remove` no longer panics when a path contains a backslash.
+    On Unix, `sub\f.txt` now matches the managed file `sub/f.txt` unless a file with that exact name is also managed.
+time: 2026-12-30T06:00:00Z
+```
+
+- **Component:** use the command name if one fits. Otherwise use `features`, `fixes`, `misc`, `library` or `apm`. `.changie.yaml` has the full list.
+- **Kind:** describe the effect on users. `Breaking` and `Added` cause a minor version bump, and the other kinds cause a patch bump.
+- **First line of the body:** this becomes the heading. Write a full sentence that says what changed and names the command or option. Don't repeat the kind, as in "Fixed: ...".
+- **Remaining lines:** optional. Explain the impact or what the user needs to do, not how the code changed. Leave them out if the heading says enough.
+- **Breaking changes:** say what users must change, with a before and after example if it helps.
+
+The body is Markdown. Wrapped lines in a paragraph are joined, and lists keep their lines. Put code in a triple-backtick fence, because indented code without a fence is joined like a paragraph. Leave a blank line before and after lists and code blocks.
+
+Run `just changelog-preview` to check the result.
+
 ### Release Flow
 
 1. **Prepare changelog fragments** - User-facing changes should include a fragment created with:
@@ -174,9 +197,11 @@ Before merging a release PR, ensure:
    just change    # Runs: changie new
    ```
 
-   Select one of the configured kinds (`Breaking`, `Added`, `Fixed`, `Performance`, `Changed`, `Reverted`, `Dependencies`, `Security`) and an appropriate component (`features`, `fixes`, `misc`, `library`, or a command name: `apply`, `browse`, `cache`, `create`, `edit`, `move`, `remove`, `restore`, `source`, `status`, `switch`, `sync`, `update`).
+   See [Writing a change fragment](#writing-a-change-fragment) for what to put in it.
 
    No changelog fragment is needed for CI-only/release-plumbing documentation changes that do not affect the published binary.
+
+   The `Changelog` PR check fails if any commit is a `feat`, `fix`, `security` or breaking change and the PR adds no fragment.
 
 2. **Create/update the release PR** - On every push to `main`, the changie release workflow (`.github/workflows/changie-release.yml`) checks for unreleased fragments in `.changes/unreleased/`. If found, it batches them into `CHANGELOG.md`, bumps `Cargo.toml`, and creates or updates a release PR. A subsequent step in the workflow then updates `Cargo.lock` to match the new version.
 

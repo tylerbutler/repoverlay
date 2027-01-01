@@ -6,6 +6,11 @@ on:
 permissions:
   pull-requests: write
 
+env:
+  # Fork PRs get a read-only token, so they can't be commented on. Every result
+  # also goes to the job summary, which works for all PRs.
+  CAN_COMMENT: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+
 jobs:
   # Semver compatibility check with PR comments
   semver:
@@ -40,6 +45,7 @@ jobs:
             echo "$OUTPUT"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
+          printf '## Semver Check\n\n```\n%s\n```\n' "$OUTPUT" >> "$GITHUB_STEP_SUMMARY"
           case "$EXIT_CODE" in
             0) echo "result=compatible" >> "$GITHUB_OUTPUT" ;;
             100) echo "result=breaking" >> "$GITHUB_OUTPUT" ;;
@@ -50,7 +56,7 @@ jobs:
               ;;
           esac
       - name: Comment on PR with breaking changes
-        if: steps.semver.outputs.result == 'breaking'
+        if: steps.semver.outputs.result == 'breaking' && env.CAN_COMMENT == 'true'
         uses: marocchino/sticky-pull-request-comment@5770ad5eb8f42dd2c4f34da00c94c5381e49af88 # ratchet:marocchino/sticky-pull-request-comment@v3.0.5
         with:
           header: semver-check
@@ -65,7 +71,7 @@ jobs:
 
             If these changes are intentional, please ensure the version bump reflects the breaking change.
       - name: Comment on PR with semver check error
-        if: failure() && steps.semver.outputs.result == 'error'
+        if: failure() && steps.semver.outputs.result == 'error' && env.CAN_COMMENT == 'true'
         uses: marocchino/sticky-pull-request-comment@5770ad5eb8f42dd2c4f34da00c94c5381e49af88 # ratchet:marocchino/sticky-pull-request-comment@v3.0.5
         with:
           header: semver-check
@@ -80,7 +86,7 @@ jobs:
 
             Fix the check error and rerun the workflow to determine compatibility.
       - name: Remove semver comment if no breaking changes
-        if: steps.semver.outputs.result == 'compatible'
+        if: steps.semver.outputs.result == 'compatible' && env.CAN_COMMENT == 'true'
         uses: marocchino/sticky-pull-request-comment@5770ad5eb8f42dd2c4f34da00c94c5381e49af88 # ratchet:marocchino/sticky-pull-request-comment@v3.0.5
         with:
           header: semver-check
@@ -137,8 +143,26 @@ jobs:
           MAIN_SIZE: ${{ steps.main-size.outputs.bytes }}
         run: python3 scripts/binary-size-diff.py "$PR_SIZE" "$MAIN_SIZE" --github-output "$GITHUB_OUTPUT"
 
+      - name: Write size summary
+        if: steps.main-size.outputs.bytes != '0'
+        env:
+          PR_SIZE: ${{ steps.diff.outputs.pr_size }}
+          MAIN_SIZE: ${{ steps.diff.outputs.main_size }}
+          DIFF: ${{ steps.diff.outputs.diff }}
+          PERCENT: ${{ steps.diff.outputs.percent }}
+        run: |
+          {
+            echo "## Binary Size"
+            echo
+            echo "| Metric | Value |"
+            echo "|--------|-------|"
+            echo "| This PR | $PR_SIZE |"
+            echo "| main | $MAIN_SIZE |"
+            echo "| Change | $DIFF ($PERCENT) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Comment on PR with size change
-        if: steps.main-size.outputs.bytes != '0' && steps.diff.outputs.significant == 'true'
+        if: steps.main-size.outputs.bytes != '0' && steps.diff.outputs.significant == 'true' && env.CAN_COMMENT == 'true'
         uses: marocchino/sticky-pull-request-comment@5770ad5eb8f42dd2c4f34da00c94c5381e49af88 # ratchet:marocchino/sticky-pull-request-comment@v3.0.5
         with:
           header: binary-size
@@ -152,7 +176,7 @@ jobs:
             | Change | ${{ steps.diff.outputs.diff }} (${{ steps.diff.outputs.percent }}) |
 
       - name: Remove size comment if not significant
-        if: steps.main-size.outputs.bytes != '0' && steps.diff.outputs.significant == 'false'
+        if: steps.main-size.outputs.bytes != '0' && steps.diff.outputs.significant == 'false' && env.CAN_COMMENT == 'true'
         uses: marocchino/sticky-pull-request-comment@5770ad5eb8f42dd2c4f34da00c94c5381e49af88 # ratchet:marocchino/sticky-pull-request-comment@v3.0.5
         with:
           header: binary-size
@@ -172,8 +196,15 @@ jobs:
         with:
           base-sha: ${{ github.event.pull_request.base.sha }}
           head-sha: ${{ github.event.pull_request.head.sha }}
-      - name: Comment with changelog preview
+          require-for-types: feat,fix,security
+      - name: Write changelog preview to summary
         if: steps.changelog.outputs.has-entries == 'true'
+        env:
+          # Written by the PR author, so never expand it inside the script.
+          PREVIEW: ${{ steps.changelog.outputs.preview }}
+        run: printf '## Changelog Preview\n\n%s\n' "$PREVIEW" >> "$GITHUB_STEP_SUMMARY"
+      - name: Comment with changelog preview
+        if: steps.changelog.outputs.has-entries == 'true' && env.CAN_COMMENT == 'true'
         uses: marocchino/sticky-pull-request-comment@5770ad5eb8f42dd2c4f34da00c94c5381e49af88 # ratchet:marocchino/sticky-pull-request-comment@v3.0.5
         with:
           header: changelog
@@ -184,23 +215,37 @@ jobs:
 
             ${{ steps.changelog.outputs.preview }}
       - name: Comment about missing changelog
-        if: steps.changelog.outputs.has-entries == 'false' && steps.changelog.outputs.needs-entry == 'true'
+        if: steps.changelog.outputs.has-entries == 'false' && steps.changelog.outputs.needs-entry == 'true' && env.CAN_COMMENT == 'true'
         uses: marocchino/sticky-pull-request-comment@5770ad5eb8f42dd2c4f34da00c94c5381e49af88 # ratchet:marocchino/sticky-pull-request-comment@v3.0.5
         with:
           header: changelog
           message: |
             ## Missing Changelog Entry
 
-            This PR includes commits with types that typically require a changelog entry (`${{ steps.changelog.outputs.commit-types-found }}`), but no changie fragment was found.
+            This PR includes commits with types that require a changelog entry (`${{ steps.changelog.outputs.commit-types-found }}`), but no changie fragment was found.
 
             To add one, run:
 
             ```
             changie new
             ```
+
+            See [Writing a change fragment](https://github.com/tylerbutler/repoverlay/blob/main/DEV.md#writing-a-change-fragment).
       - name: Remove changelog comment
-        if: steps.changelog.outputs.has-entries == 'false' && steps.changelog.outputs.needs-entry == 'false'
+        if: steps.changelog.outputs.has-entries == 'false' && steps.changelog.outputs.needs-entry == 'false' && env.CAN_COMMENT == 'true'
         uses: marocchino/sticky-pull-request-comment@5770ad5eb8f42dd2c4f34da00c94c5381e49af88 # ratchet:marocchino/sticky-pull-request-comment@v3.0.5
         with:
           header: changelog
           delete: true
+      - name: Require a changelog entry
+        if: steps.changelog.outputs.has-entries == 'false' && steps.changelog.outputs.needs-entry == 'true'
+        env:
+          COMMIT_TYPES: ${{ steps.changelog.outputs.commit-types-found }}
+        run: |
+          {
+            echo "## Missing Changelog Entry"
+            echo
+            echo "Commit types in this PR: $COMMIT_TYPES. Run \`changie new\` and commit the fragment. See [Writing a change fragment](https://github.com/tylerbutler/repoverlay/blob/main/DEV.md#writing-a-change-fragment)."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::This PR needs a changelog entry. Run 'changie new' and commit the fragment. See https://github.com/tylerbutler/repoverlay/blob/main/DEV.md#writing-a-change-fragment"
+          exit 1

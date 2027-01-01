@@ -34,3 +34,4 @@ This repository optionally uses **jj (Jujutsu)** colocated with git. Check for a
   - `.changie.yaml` — changelog fragments in `.changes/unreleased/*.yaml`, aggregated per release
   - `dist-workspace.toml` — binary + homebrew publish via `cargo-dist`; custom `./publish-homebrew-tap` job uses a GitHub App token (see `.github/workflows/publish-homebrew-tap.yml`)
 - **No changelog fragments for CI-only changes.** If the change doesn't affect the published binary (workflows, release plumbing, repo policy), skip the changie entry — even when the `changelog` skill suggests one
+- **Writing changelog fragments:** follow "Writing a change fragment" in `DEV.md`
