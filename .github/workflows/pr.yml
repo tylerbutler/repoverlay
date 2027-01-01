@@ -196,6 +196,7 @@ jobs:
         with:
           base-sha: ${{ github.event.pull_request.base.sha }}
           head-sha: ${{ github.event.pull_request.head.sha }}
+          require-for-types: feat,fix,security
       - name: Write changelog preview to summary
         if: steps.changelog.outputs.has-entries == 'true'
         env:

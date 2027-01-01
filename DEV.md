@@ -201,7 +201,7 @@ Run `just changelog-preview` to check the result.
 
    No changelog fragment is needed for CI-only/release-plumbing documentation changes that do not affect the published binary.
 
-   The `Changelog` PR check fails if any commit is a `feat`, `fix`, `refactor`, `security` or breaking change and the PR adds no fragment.
+   The `Changelog` PR check fails if any commit is a `feat`, `fix`, `security` or breaking change and the PR adds no fragment.
 
 2. **Create/update the release PR** - On every push to `main`, the changie release workflow (`.github/workflows/changie-release.yml`) checks for unreleased fragments in `.changes/unreleased/`. If found, it batches them into `CHANGELOG.md`, bumps `Cargo.toml`, and creates or updates a release PR. A subsequent step in the workflow then updates `Cargo.lock` to match the new version.
 
