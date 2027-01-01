@@ -8,10 +8,13 @@ versionExt: md
 envPrefix: CHANGIE
 versionFormat: '## {{.Version}} - {{.Time.Format "2006-01-02"}}'
 kindFormat: '#### {{.Kind}}'
+# The first body line becomes the heading. In the rest, hard-wrapped lines are
+# joined because GitHub release notes render them as line breaks. Lists and
+# fenced code (the odd parts when split on ```) keep their lines.
 changeFormat: |-
     ##### {{(splitn "\n" 2 .Body)._0}}
     {{with (splitn "\n" 2 .Body)._1 | default "" | trim}}
-    {{regexReplaceAll "([^\n])\n([^\n])" . "${1} ${2}"}}
+    {{range $i, $part := splitList "```" .}}{{if $i}}```{{end}}{{if mod $i 2}}{{$part}}{{else}}{{regexReplaceAll "([^\n])\n[ \t]*([^ \t\n*+0-9#>|-]|[*+-][^ \n]|[0-9]+([.)][^ \n]|[^0-9.)\n]))" $part "${1} ${2}"}}{{end}}{{end}}
     {{end}}
 body:
     block: true
