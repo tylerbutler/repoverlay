@@ -228,6 +228,8 @@ jobs:
             ```
             changie new
             ```
+
+            See [Writing a change fragment](https://github.com/tylerbutler/repoverlay/blob/main/DEV.md#writing-a-change-fragment).
       - name: Remove changelog comment
         if: steps.changelog.outputs.has-entries == 'false' && steps.changelog.outputs.needs-entry == 'false' && env.CAN_COMMENT == 'true'
         uses: marocchino/sticky-pull-request-comment@5770ad5eb8f42dd2c4f34da00c94c5381e49af88 # ratchet:marocchino/sticky-pull-request-comment@v3.0.5
@@ -242,7 +244,7 @@ jobs:
           {
             echo "## Missing Changelog Entry"
             echo
-            echo "Commit types in this PR: $COMMIT_TYPES. Run \`changie new\` and commit the fragment."
+            echo "Commit types in this PR: $COMMIT_TYPES. Run \`changie new\` and commit the fragment. See [Writing a change fragment](https://github.com/tylerbutler/repoverlay/blob/main/DEV.md#writing-a-change-fragment)."
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "::error::This PR needs a changelog entry. Run 'changie new' and commit the fragment."
+          echo "::error::This PR needs a changelog entry. Run 'changie new' and commit the fragment. See https://github.com/tylerbutler/repoverlay/blob/main/DEV.md#writing-a-change-fragment"
           exit 1
