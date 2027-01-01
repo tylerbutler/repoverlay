@@ -88,19 +88,23 @@ fn claim_profile_lock(
 
 /// Remove every ephemerally-applied profile, in reverse application order.
 ///
-/// All removals are attempted even if one fails; the first error is returned so
-/// the caller can surface it.
+/// Try every removal and report how to recover each profile left applied.
 fn rollback_applied(applied: &[String], harness: AgentHarness, target: &Path) -> Result<()> {
-    let mut first_err: Option<anyhow::Error> = None;
+    let mut failures = Vec::new();
     for profile in applied.iter().rev() {
         if let Err(error) =
             crate::profile_plan::remove_profile_for_session(profile, harness, target)
-            && first_err.is_none()
         {
-            first_err = Some(error);
+            failures.push(format!(
+                "{error:#}. Profile '{profile}' is still applied. After fixing the problem, run \
+                 `repoverlay profile remove {profile} --harness {harness}`."
+            ));
         }
     }
-    first_err.map_or(Ok(()), Err)
+    if !failures.is_empty() {
+        bail!("{}", failures.join("\n"));
+    }
+    Ok(())
 }
 
 /// Apply one or more profiles ephemerally, run the agent harness for the

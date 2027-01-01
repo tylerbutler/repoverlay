@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::managed_block::{Block, find_block};
 use crate::profile::{
     ProfileFileEntry, ProfileMode, ProfileState, SkippedCapability, save_profile_state,
 };
@@ -249,6 +250,7 @@ fn apply_profile_config_with_harness_home(
     };
     let plan = applicator.plan(profile, &context)?;
     preflight_plan(&plan, &context.profile_asset_dir)?;
+    check_managed_regions(&plan.actions)?;
     check_profile_ownership_conflicts(&plan.actions, target, None)?;
     let mut state = ProfileState {
         name: name.to_string(),
@@ -429,7 +431,6 @@ fn execute_profile_action(
             marker_id,
         } => {
             crate::profile::validate_profile_marker_component(&marker_id)?;
-            reject_symlink_profile_target(&region_target)?;
             let mut bodies = Vec::with_capacity(instruction_bodies.len());
             for instruction in &instruction_bodies {
                 let content = match instruction {
@@ -453,19 +454,10 @@ fn execute_profile_action(
             // than restoring a snapshot, so other profiles' regions and user
             // edits survive; we only record whether we created the file, to
             // decide deletion on empty during removal.
-            let (current, existed) = match fs::read_to_string(&region_target) {
-                Ok(content) => (content, true),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => (String::new(), false),
-                Err(err) => {
-                    return Err(err).with_context(|| {
-                        format!(
-                            "Failed to read managed-region target {}",
-                            region_target.display()
-                        )
-                    });
-                }
-            };
-            let updated = upsert_managed_region(&current, &marker_id, &body);
+            let current = read_managed_file(&region_target, &marker_id)?;
+            let existed = current.is_some();
+            let updated =
+                upsert_managed_region(current.as_deref().unwrap_or_default(), &marker_id, &body);
             if let Some(parent) = region_target.parent() {
                 fs::create_dir_all(parent).with_context(|| {
                     format!(
@@ -770,8 +762,25 @@ fn restore_profile_files(
     Ok(())
 }
 
+/// Check instruction files before restoring any files or consuming backups.
+pub(crate) fn check_profile_removal_markers(
+    name: &str,
+    harness: AgentHarness,
+    target: &Path,
+    files: &[ProfileFileEntry],
+) -> Result<()> {
+    for file in files {
+        if file.action == "managed-region" {
+            ensure_removable_managed_region(harness, target, file)?;
+            read_managed_file(&file.target, name)?;
+        }
+    }
+    Ok(())
+}
+
 fn remove_profile_inner(name: &str, harness: AgentHarness, target: &Path) -> Result<()> {
     let state = crate::profile::load_profile_state(target, name, harness)?;
+    check_profile_removal_markers(name, harness, target, &state.files)?;
     restore_profile_files(name, harness, target, &state.files)?;
     for overlay in &state.overlays {
         let overlay_state_path = target
@@ -1329,6 +1338,57 @@ fn restore_merge_json_backup(
     Ok(())
 }
 
+// Apply and snapshot restoration must reject a malformed target before
+// executing the first action. The edits also check the current file again.
+fn check_managed_regions(actions: &[ProfileAction]) -> Result<()> {
+    for action in actions {
+        if let ProfileAction::WriteManagedRegion {
+            target, marker_id, ..
+        } = action
+        {
+            read_managed_file(target, marker_id)?;
+        }
+    }
+    Ok(())
+}
+
+/// Read and validate the same bytes we will edit. An extra marker outside
+/// the block would survive removal and break the next apply or rollback.
+fn read_managed_file(target: &Path, marker_id: &str) -> Result<Option<String>> {
+    reject_symlink_profile_target(target)?;
+    let content = match fs::read_to_string(target) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("Failed to read managed-region target {}", target.display())
+            });
+        }
+    };
+    let (begin, end) = region_markers(marker_id);
+    // A padded marker could be inside a code example. Refuse to edit it
+    // rather than guessing which lines are safe to remove.
+    let is_marker = |line: &str| {
+        let line = line.trim();
+        line == begin || line == end
+    };
+    let valid = match managed_region(&content, &begin, &end) {
+        Block::Absent => !content.lines().any(is_marker),
+        Block::Unclosed(_) => false,
+        Block::Complete(range) => !content[..range.start]
+            .lines()
+            .chain(content[range.end..].lines())
+            .any(is_marker),
+    };
+    if !valid {
+        bail!(
+            "Cannot edit profile '{marker_id}' in {}: repair missing or duplicate managed region markers or remove surrounding whitespace first",
+            target.display()
+        );
+    }
+    Ok(Some(content))
+}
+
 /// Validate that a managed-region target is an allowed shared context file.
 fn ensure_removable_managed_region(
     harness: AgentHarness,
@@ -1362,19 +1422,8 @@ fn restore_managed_region(
     file: &ProfileFileEntry,
 ) -> Result<()> {
     ensure_removable_managed_region(harness, repo_target, file)?;
-    reject_symlink_profile_target(&file.target)?;
-
-    let current = match fs::read_to_string(&file.target) {
-        Ok(content) => content,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            return Err(err).with_context(|| {
-                format!(
-                    "Failed to read managed-region target during removal: {}",
-                    file.target.display()
-                )
-            });
-        }
+    let Some(current) = read_managed_file(&file.target, name)? else {
+        return Ok(());
     };
 
     let stripped = strip_managed_region(&current, name);
@@ -1455,23 +1504,10 @@ fn is_reserved_marker_line(line: &str) -> bool {
         && (trimmed.ends_with(":begin -->") || trimmed.ends_with(":end -->"))
 }
 
-/// Locate the complete block, including its final line ending if present.
-/// Count bytes in the original text so mixed line endings elsewhere survive.
-fn managed_region_range(content: &str, begin: &str, end: &str) -> Option<std::ops::Range<usize>> {
-    let mut start = None;
-    let mut offset = 0;
-    for line in content.split_inclusive('\n') {
-        let text = line.trim_end_matches(['\r', '\n']);
-        if let Some(start) = start {
-            if text == end {
-                return Some(start..offset + line.len());
-            }
-        } else if text == begin {
-            start = Some(offset);
-        }
-        offset += line.len();
-    }
-    None
+fn managed_region(content: &str, begin: &str, end: &str) -> Block {
+    find_block(content, begin, end, |line| {
+        is_reserved_marker_line(line).then_some(line)
+    })
 }
 
 /// Insert or replace a managed region, using the file's first line ending
@@ -1491,7 +1527,7 @@ fn upsert_managed_region(content: &str, marker_id: &str, body: &str) -> String {
     block.push_str(ending);
 
     let mut out = content.to_owned();
-    if let Some(range) = managed_region_range(content, &begin, &end) {
+    if let Block::Complete(range) = managed_region(content, &begin, &end) {
         out.replace_range(range, &block);
     } else {
         if !content.is_empty() {
@@ -1511,7 +1547,7 @@ fn upsert_managed_region(content: &str, marker_id: &str, body: &str) -> String {
 fn strip_managed_region(content: &str, marker_id: &str) -> String {
     let (begin, end) = region_markers(marker_id);
     let mut out = content.to_owned();
-    if let Some(mut range) = managed_region_range(content, &begin, &end) {
+    if let Block::Complete(mut range) = managed_region(content, &begin, &end) {
         if let Some(separator @ ("\n" | "\r\n")) =
             content[..range.start].split_inclusive('\n').next_back()
         {
@@ -2513,6 +2549,7 @@ fn restore_profile_from_snapshot(target: &Path, snapshot: &ProfileSnapshot) -> R
     }
     check_profile_removal_lock(name, harness, target)?;
     check_profile_ownership_conflicts(&actions, target, None)?;
+    check_managed_regions(&actions)?;
 
     let mut state = ProfileState {
         name: name.to_string(),
@@ -2698,6 +2735,123 @@ mod tests {
         let replaced = upsert_managed_region(&content, "alpha", "A2");
         assert!(replaced.contains("A2"));
         assert!(replaced.contains("B body"));
+    }
+
+    #[test]
+    fn damaged_instruction_block_keeps_the_file_and_profile_until_repaired() {
+        let repo = tempfile::TempDir::new().unwrap();
+        let target = repo.path().join("CLAUDE.md");
+        let json = repo.path().join(".mcp.json");
+        let user_json = r#"{"mcpServers":{"demo":{"command":"user"}}}"#;
+        fs::write(&json, user_json).unwrap();
+        let config = ProfileConfig {
+            resolved_mcp_servers: serde_json::from_value(
+                serde_json::json!({"demo": {"command": "managed"}}),
+            )
+            .unwrap(),
+            instructions: vec![InstructionConfig {
+                content: Some("Be concise.".into()),
+                ..InstructionConfig::default()
+            }],
+            ..ProfileConfig::default()
+        };
+        let apply = || apply_profile_config("docs", AgentHarness::Claude, repo.path(), &config);
+        let remove = || remove_profile("docs", AgentHarness::Claude, repo.path());
+        fs::write(&target, "Top\n").unwrap();
+        let mut applied = apply().unwrap();
+        // Removal runs in reverse. A late error must not consume the JSON backup.
+        applied
+            .files
+            .sort_by_key(|file| file.action != "managed-region");
+        save_profile_state(repo.path(), &applied).unwrap();
+        let managed = fs::read(&json).unwrap();
+        let state =
+            crate::profile::profile_state_path(repo.path(), "docs", AgentHarness::Claude).unwrap();
+        let saved = fs::read(&state).unwrap();
+        let (_, end) = region_markers("docs");
+        let original = fs::read_to_string(&target).unwrap();
+        let damaged = original.replace(&end, "USER TEXT");
+        fs::write(&target, &damaged).unwrap();
+
+        let error = remove().unwrap_err().to_string();
+        assert!(
+            error.contains("docs") && error.contains("CLAUDE.md"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&json).unwrap(), managed);
+        assert!(apply().is_err());
+        assert!(remove().is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), damaged);
+        assert_eq!(fs::read(&state).unwrap(), saved);
+
+        fs::write(&target, format!("{original}USER TEXT\n")).unwrap();
+        remove().unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "Top\nUSER TEXT\n");
+        let restored: Value = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
+        assert_eq!(restored["mcpServers"]["demo"]["command"], "user");
+        assert!(!state.exists());
+    }
+
+    #[test]
+    fn padded_markers_are_not_mistaken_for_an_absent_block() {
+        let repo = tempfile::TempDir::new().unwrap();
+        let target = repo.path().join("AGENTS.md");
+        let (begin, end) = region_markers("docs");
+        for content in [
+            format!("  {begin}\r\nUser notes\r\n{end}  \r\n"),
+            format!("{begin}\nText\n{end}\n  {end}\n"),
+        ] {
+            fs::write(&target, &content).unwrap();
+            assert!(read_managed_file(&target, "docs").is_err());
+        }
+    }
+
+    #[test]
+    fn apply_rejects_an_unclosed_block_even_without_saved_state() {
+        let repo = tempfile::TempDir::new().unwrap();
+        let target = repo.path().join("AGENTS.md");
+        let config = ProfileConfig {
+            instructions: vec![InstructionConfig {
+                content: Some("New text".into()),
+                ..InstructionConfig::default()
+            }],
+            ..ProfileConfig::default()
+        };
+        let (begin, end) = region_markers("docs");
+        for suffix in [String::new(), format!("{begin}\nbody\n{end}\n")] {
+            let damaged = format!("Top\r\n{begin}\r\nUSER TEXT\r\n{suffix}");
+            fs::write(&target, &damaged).unwrap();
+            let error = apply_profile_config("docs", AgentHarness::Copilot, repo.path(), &config)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("docs") && error.contains("AGENTS.md"),
+                "{error}"
+            );
+            assert_eq!(fs::read_to_string(&target).unwrap(), damaged);
+        }
+    }
+
+    #[test]
+    fn replacing_a_profile_with_stray_markers_keeps_the_old_state() {
+        let repo = tempfile::TempDir::new().unwrap();
+        let target = repo.path().join("CLAUDE.md");
+        let config = ProfileConfig {
+            instructions: vec![InstructionConfig {
+                content: Some("Old text".into()),
+                ..InstructionConfig::default()
+            }],
+            ..ProfileConfig::default()
+        };
+        let harness = AgentHarness::Claude;
+        apply_profile_config("docs", harness, repo.path(), &config).unwrap();
+        let old = fs::read_to_string(&target).unwrap();
+        let (_, end) = region_markers("docs");
+        let damaged = format!("{end}\n{old}");
+        fs::write(&target, &damaged).unwrap();
+        assert!(replace_profile_config("docs", harness, repo.path(), &config).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), damaged);
+        assert!(crate::profile::load_profile_state(repo.path(), "docs", harness).is_ok());
     }
 
     #[test]

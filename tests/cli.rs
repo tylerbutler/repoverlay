@@ -1528,6 +1528,37 @@ profiles =
 }
 
 #[test]
+fn copilot_cleanup_explains_how_to_remove_a_damaged_profile() {
+    let ctx = TestContext::new();
+    let root = tempfile::TempDir::new().unwrap();
+    ctx.write_repo_config(
+        "profiles =\n  docs =\n    instructions =\n      =\n        content = Write clearly.\n",
+    );
+    cargo_bin_cmd!("repoverlay")
+        .args(["copilot", "--profile", "docs", "--target"])
+        .arg(ctx.repo_path())
+        .args([
+            "--",
+            "-c",
+            "head -n 1 AGENTS.md > saved && mv saved AGENTS.md",
+        ])
+        .env("XDG_CONFIG_HOME", root.path().join("config"))
+        .env("REPOVERLAY_COPILOT_HOME", root.path().join("copilot"))
+        .env("REPOVERLAY_COPILOT_COMMAND", "sh")
+        .env("REPOVERLAY_NO_UPDATE_CHECK", "1")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("repair missing or duplicate"))
+        .stderr(predicate::str::contains("still applied"))
+        .stderr(predicate::str::contains(
+            "repoverlay profile remove docs --harness copilot",
+        ));
+
+    assert!(ctx.file_exists(".repoverlay/profiles/docs.copilot.ccl"));
+    assert!(!ctx.file_exists(".repoverlay/profiles/docs.copilot.lock"));
+}
+
+#[test]
 fn copilot_profile_resolves_repo_root_from_subdirectory() {
     let ctx = TestContext::new();
     let config_dir = tempfile::TempDir::new().unwrap();
@@ -2866,6 +2897,57 @@ profiles =
             .unwrap();
     assert_eq!(mcp["mcpServers"]["rust"]["command"], "uvx");
     assert_eq!(mcp["mcpServers"]["other"]["command"], "other");
+}
+
+#[test]
+fn remove_all_checks_damaged_profiles_before_removing_newer_ones() {
+    let ctx = TestContext::new();
+    let root = tempfile::TempDir::new().unwrap();
+    ctx.write_repo_config(
+        r"
+profiles =
+  docs =
+    instructions =
+      =
+        content = Write clearly.
+  rust =
+    instructions =
+      =
+        content = Use Rust 2024.
+",
+    );
+    let cmd = |args: &[&str]| {
+        let mut cmd = cargo_bin_cmd!("repoverlay");
+        cmd.args(args)
+            .arg("--target")
+            .arg(ctx.repo_path())
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("REPOVERLAY_COPILOT_HOME", root.path().join("copilot"))
+            .env("REPOVERLAY_NO_UPDATE_CHECK", "1");
+        cmd
+    };
+    for name in ["docs", "rust"] {
+        cmd(&["profile", "apply", name, "--harness", "copilot"])
+            .assert()
+            .success();
+    }
+
+    let path = ctx.repo_path().join("AGENTS.md");
+    let original = fs::read_to_string(&path).unwrap();
+    let damaged = original.replace("<!-- repoverlay:profile:docs:end -->", "User notes");
+    fs::write(&path, &damaged).unwrap();
+    cmd(&["remove", "--all"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("repair missing or duplicate"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), damaged);
+    assert!(ctx.file_exists(".repoverlay/profiles/rust.copilot.ccl"));
+    assert!(ctx.file_exists(".repoverlay/profiles/docs.copilot.ccl"));
+
+    fs::write(&path, original).unwrap();
+    cmd(&["remove", "--all"]).assert().success();
+    assert!(!ctx.file_exists(".repoverlay/profiles/rust.copilot.ccl"));
+    assert!(!ctx.file_exists(".repoverlay/profiles/docs.copilot.ccl"));
 }
 
 #[test]

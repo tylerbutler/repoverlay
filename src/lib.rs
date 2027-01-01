@@ -15,6 +15,7 @@ mod github;
 mod harness_process;
 mod json_merge;
 mod library;
+mod managed_block;
 mod overlay_name;
 mod overlay_repo;
 mod path_safety;
