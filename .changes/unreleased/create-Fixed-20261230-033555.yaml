@@ -1,6 +1,0 @@
-component: create
-kind: Fixed
-body: |-
-    `create --force` no longer empties files that are already linked to the overlay being recreated.
-    This happened when you ran `create --output <dir> --force` again after applying the overlay from that directory.
-time: 2026-12-30T03:35:55.737976829Z
